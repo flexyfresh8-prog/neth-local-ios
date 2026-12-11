@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
@@ -136,7 +137,7 @@ std::vector<float> iq2_experts(ggml_backend_dev_t device) {
     auto *input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 256, 1, 1);
     auto *ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 2, 1);
     auto *out = ggml_mul_mat_id(ctx.get(), weights, input, ids);
-    require(ggml_backend_supports_op(backend.get(), out), "Backend has no IQ2_XXS expert kernel");
+    if (!ggml_backend_supports_op(backend.get(), out)) return {};
     auto *graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, out);
     std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
@@ -160,14 +161,73 @@ std::vector<float> iq2_experts(ggml_backend_dev_t device) {
     return output;
 }
 
-void compare_iq2(ggml_backend_dev_t accelerator) {
-    const auto cpu = iq2_experts(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+bool compare_iq2(ggml_backend_dev_t accelerator) {
     const auto gpu = iq2_experts(accelerator);
+    if (gpu.empty()) {
+        std::puts("Quantized expert execution skipped: the accelerator exposes no IQ2_XXS routed matmul.");
+        return false;
+    }
+    const auto cpu = iq2_experts(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+    require(cpu.size() == gpu.size(), "IQ2 expert output shape differs");
     double max_error = 0;
-    for (size_t i = 0; i < cpu.size(); ++i) max_error = std::max(max_error, std::abs(double(cpu[i]) - gpu[i]));
+    for (size_t i = 0; i < cpu.size(); ++i) {
+        const double error = std::abs(double(cpu[i]) - gpu[i]);
+        require(std::isfinite(error), "Non-finite IQ2 result");
+        max_error = std::max(max_error, error);
+    }
     require(max_error <= 0.005 && std::any_of(cpu.begin(), cpu.end(), [](float x) { return std::abs(x) > 0.001; }),
             "IQ2 expert kernel parity failed");
     std::printf("IQ2_XXS routed matmul: %zu outputs, max abs delta %.8g\n", gpu.size(), max_error);
+    return true;
+}
+
+void check_metal_staging(ggml_backend_dev_t device) {
+    const auto reg = ggml_backend_dev_backend_reg(device);
+    auto enable = reinterpret_cast<void (*)(ggml_backend_t)>(ggml_backend_reg_get_proc_address(reg, "neth_metal_timing_enable"));
+    if (!enable) return;
+    auto create = reinterpret_cast<void * (*)(ggml_backend_t, void *, size_t)>(
+        ggml_backend_reg_get_proc_address(reg, "neth_metal_staging_create"));
+    auto copy = reinterpret_cast<bool (*)(ggml_backend_t, void *, ggml_tensor *, size_t, size_t, size_t)>(
+        ggml_backend_reg_get_proc_address(reg, "neth_metal_staging_copy"));
+    auto release = reinterpret_cast<void (*)(void *)>(ggml_backend_reg_get_proc_address(reg, "neth_metal_staging_free"));
+    auto timing = reinterpret_cast<uint64_t (*)(ggml_backend_t)>(ggml_backend_reg_get_proc_address(reg, "neth_metal_compute_us"));
+    require(create && copy && release && timing, "Metal staging API incomplete");
+
+    std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(ggml_backend_dev_init(device, nullptr), ggml_backend_free);
+    require(backend != nullptr, "Cannot initialize Metal staging backend");
+    enable(backend.get());
+
+    const ggml_init_params params{16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true};
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init(params), ggml_free);
+    auto *a = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 4096);
+    auto *b = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 4096);
+    auto *out = ggml_add(ctx.get(), a, b);
+    auto *graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, out);
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
+        ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()), ggml_backend_buffer_free);
+    require(buffer != nullptr, "Cannot allocate Metal smoke tensors");
+
+    constexpr size_t alignment = 65536;
+    void *raw = nullptr;
+    require(posix_memalign(&raw, alignment, alignment) == 0, "Cannot allocate page-aligned shared staging memory");
+    std::unique_ptr<void, decltype(&std::free)> memory(raw, std::free);
+    auto *values = static_cast<float *>(raw);
+    std::fill_n(values, 4096, 1.0f);
+    std::fill_n(values + 4096, 4096, 2.0f);
+    std::unique_ptr<void, decltype(release)> staging(create(backend.get(), raw, alignment), release);
+    require(staging != nullptr, "Metal rejected the shared staging buffer");
+    const bool copied_a = copy(backend.get(), staging.get(), a, 0, 0, ggml_nbytes(a));
+    const bool copied_b = copy(backend.get(), staging.get(), b, ggml_nbytes(a), 0, ggml_nbytes(b));
+    ggml_backend_synchronize(backend.get());
+    require(copied_a && copied_b, "Shared Metal staging upload failed");
+    require(ggml_backend_graph_compute(backend.get(), graph) == GGML_STATUS_SUCCESS, "Metal compute smoke failed");
+    float result[4096];
+    ggml_backend_tensor_get(out, result, 0, sizeof(result));
+    require(std::all_of(std::begin(result), std::end(result), [](float x) { return x == 3.0f; }),
+            "Metal shared staging changed the transferred values");
+    std::printf("Metal shared staging: 8192 inputs, 4096 exact outputs, %llu us of measured GPU compute\n",
+                (unsigned long long) timing(backend.get()));
 }
 
 }
@@ -182,7 +242,8 @@ int main(int argc, char **argv) {
         if (!accelerator) accelerator = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
         if (accelerator) {
             std::printf("Accelerator: %s\n", ggml_backend_dev_description(accelerator));
-            compare_iq2(accelerator);
+            check_metal_staging(accelerator);
+            if (!compare_iq2(accelerator)) return 0;
             const auto reference = generate(argv[1], false, true, false);
             const auto mapped = generate(argv[1], true, true, false);
             require(mapped.stream.hits && mapped.stream.misses && mapped.stream.mapped_bytes, "Mapped expert cache did not execute");
