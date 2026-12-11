@@ -98,7 +98,9 @@ struct ModelPanel: View {
 
             Section {
                 assetRow(.qwen4, detail: "Unsloth · UD-IQ2_XXS · \(LocalModels.size(ModelAsset.qwen4Bytes))")
-                Text("qwen4exp · 2 GGUF shards · \(LocalModels.size(ModelAsset.qwen4Bytes + 256 * 1024 * 1024)) free storage. Experimental on iPad.")
+                Text("qwen4exp · 2 GGUF shards · \(LocalModels.size(ModelAsset.qwen4Bytes + 256 * 1024 * 1024)) free storage. Estimated model working set starts near 2.8 GiB.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("Backend supports qwen4exp. A16 performance is experimental.")
                     .font(.caption).foregroundStyle(.secondary)
                 Link("Quantization and file details", destination: ModelAsset.qwen4Card).font(.footnote)
             } header: { Text("Extreme Offload model") }
@@ -307,7 +309,7 @@ struct ModelPanel: View {
                         Button("Pause") { models.cancelDownload() }
                     }
                 } else {
-                    Button("Download") { models.download(asset) }
+                    Button(models.hasPartial(asset) ? "Resume" : "Download") { models.download(asset) }
                         .buttonStyle(.bordered)
                         .disabled(models.activeDownload != nil)
                 }

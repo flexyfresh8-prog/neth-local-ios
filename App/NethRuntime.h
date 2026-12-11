@@ -38,7 +38,7 @@ typedef struct {
     uint64_t available, footprint, peak;
     uint64_t hits, misses, evictions, cache_bytes, occupied_bytes;
     uint64_t read_bytes, mapped_bytes, read_us;
-    int32_t layer, active_count, context, position, generated;
+    int32_t layer, active_count, context, position, generated, prompt_tokens;
     uint16_t experts[16];
     uint16_t loaded_mask;
     bool direct;

@@ -45,6 +45,7 @@ struct NLRuntime {
     mtmd_context *vision = nullptr;
     std::string projector;
     bool qwen = false;
+    bool qwen4 = false;
     bool metal = false;
     size_t stream_budget = 0;
     size_t peak = 0;
@@ -186,7 +187,7 @@ static NLRuntime *open_runtime(const char *model_path, int32_t context, bool met
         report(error, error_size, "Enable Extreme Offload Mode for Qwen4.");
         return nullptr;
     }
-    if (stream && !llama_model_n_params(runtime->model)) return nullptr;
+    runtime->qwen4 = qwen4;
     runtime->qwen = qwen4 || std::strcmp(arch, "qwen35") == 0 || std::strcmp(arch, "qwen35moe") == 0;
     runtime->metal = metal;
     runtime->windows_layers = windows_layers;
@@ -456,6 +457,34 @@ static void qwen_assistant(std::string &prompt, bool thinking, const std::string
     prompt += prefix;
 }
 
+static std::string qwen4_prompt(const NLMessage *messages, size_t first, size_t count,
+                                const char *reference, bool thinking, const std::string &prefix) {
+    // Text chat follows the checkpoint template's system turn and empty reasoning blocks.
+    std::string prompt = "<|im_start|>system\nReasoning effort is set to ";
+    prompt += thinking ? "high.<|im_end|>\n" : "off.<|im_end|>\n";
+    qwen_reference(prompt, reference);
+    for (size_t i = first; i < count; ++i) {
+        std::string text = messages[i].text;
+        prompt += "<|im_start|>";
+        prompt += messages[i].role;
+        prompt += '\n';
+        if (std::strcmp(messages[i].role, "assistant") == 0) {
+            prompt += "<think></think>";
+            const auto end = text.find("</think>");
+            if (end != std::string::npos) text.erase(0, end + std::strlen("</think>"));
+            else if (text.rfind("<think>", 0) == 0) text.clear();
+            const auto start = text.find_first_not_of(" \t\r\n");
+            if (start != std::string::npos) text = text.substr(start, text.find_last_not_of(" \t\r\n") - start + 1);
+            else text.clear();
+        }
+        prompt += text;
+        prompt += "<|im_end|>\n";
+    }
+    prompt += thinking ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>";
+    prompt += prefix;
+    return prompt;
+}
+
 static std::string model_prompt(const NLRuntime &runtime, const NLMessage *messages,
                                 size_t first, size_t count, const char *reference, const std::string &prefix) {
     std::vector<llama_chat_message> chat;
@@ -572,7 +601,7 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
     auto *vocab = llama_model_get_vocab(runtime->model);
     const int32_t capacity = static_cast<int32_t>(llama_n_ctx_seq(context));
     const int32_t batch_size = static_cast<int32_t>(llama_n_batch(context));
-    const bool text_qwen = runtime->qwen && picture == no_picture;
+    const bool text_qwen = runtime->qwen && !runtime->qwen4 && picture == no_picture;
     const bool shared = runtime->windows_layers != 0;
     if (shared && (!options->prefix || picture != no_picture)) {
         report(error, error_size, "Shared compute needs a Windows connection and a text-only prompt.");
@@ -636,7 +665,9 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
         if (stopped(cancel)) return NL_STOPPED;
         const auto active_picture = picture != no_picture && picture >= first ? picture : no_picture;
         std::string prompt;
-        if (text_qwen) {
+        if (runtime->qwen4) {
+            prompt = qwen4_prompt(messages, first, count, reference, thinking, prefix);
+        } else if (text_qwen) {
             // The special end-of-message token makes this split stable when references change.
             qwen_history(prompt, messages, first, count, no_picture);
             tokens = tokenize(vocab, prompt);
@@ -716,6 +747,7 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
         data.context = capacity;
         data.position = position;
         data.generated = *generated;
+        data.prompt_tokens = stats->prompt_tokens;
         data.prefill_seconds = stats->prefill_ms / 1000;
         data.first_token_seconds = stats->first_token_ms / 1000;
         if (*generated > 0) data.generated_seconds = std::chrono::duration<double>(now - first_sample).count();
@@ -868,7 +900,7 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
     const int32_t window_left = capacity - used;
     const int32_t steps = std::min(output_limit, window_left);
     const int32_t reasoning_limit = std::min(options->reasoning_budget, steps / 3);
-    const std::string closing = "\n</think>\n\n";
+    const std::string closing = runtime->qwen4 ? "</think>" : "\n</think>\n\n";
     const auto closing_tokens = thinking ? tokenize(vocab, closing, false) : std::vector<llama_token>{};
     bool deliberating = thinking && !closing_tokens.empty();
     std::string thought_tail;

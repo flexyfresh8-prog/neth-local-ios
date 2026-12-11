@@ -124,6 +124,10 @@ struct OffloadDiagnostics: View {
             LabeledContent("App footprint", value: "\(size(s.footprint)) · peak \(size(s.peak))")
             LabeledContent("Context", value: "\(s.position) / \(s.context)")
             LabeledContent("Thermal state", value: metrics.thermal)
+            if s.prefill_seconds > 0, s.prompt_tokens > 0 {
+                let prefill = Double(s.prompt_tokens) / s.prefill_seconds
+                LabeledContent("Prompt processing", value: String(format: "%.2f tok/s", prefill))
+            }
             if s.first_token_seconds >= 0 {
                 LabeledContent("First token after load", value: String(format: "%.2f s", s.first_token_seconds))
             }
@@ -149,14 +153,14 @@ struct OffloadDiagnostics: View {
                         Text("Executing · layer \(s.layer)").font(.caption)
                         ScrollView(.horizontal) {
                             HStack(spacing: 4) {
-                                ForEach(Array(metrics.experts.enumerated()), id: \.offset) { entry in
-                                    let loaded = s.loaded_mask & (1 << entry.offset) != 0
-                                    Text("\(entry.element)")
+                                ForEach(metrics.experts.indices, id: \.self) { index in
+                                    let loaded = s.loaded_mask & (1 << index) != 0
+                                    Text("\(metrics.experts[index])")
                                         .font(.caption.monospacedDigit())
                                         .padding(4)
                                         .background(loaded ? NethPalette.violet : NethPalette.border,
                                                     in: RoundedRectangle(cornerRadius: 4))
-                                        .accessibilityLabel("Expert \(entry.element), \(loaded ? "loaded" : "cached")")
+                                        .accessibilityLabel("Expert \(metrics.experts[index]), \(loaded ? "loaded" : "cached")")
                                 }
                             }
                         }

@@ -161,12 +161,12 @@ private struct ChatScreen: View {
     }
 
     private func observeChat(_ content: some View) -> some View {
-        content.task { await chat.restore() }
+        let foreground = content.task { await chat.restore() }
         .onChange(of: photoItem) { _, item in if let item { preparePhoto(item) } }
         .onChange(of: typing) { _, focused in if focused { expandedPicker = nil } }
         .onChange(of: sheet) { _, active in if active != nil { expandedPicker = nil } }
         .onChange(of: chat.running) { _, running in if running { expandedPicker = nil } }
-        .onChange(of: models.selectedID) { _, _ in
+        let selection = foreground.onChange(of: models.selectedID) { _, _ in
             chat.unload()
             if models.current?.isPreset != true { windows.choose(nil) }
             if models.current?.needsOffload == true { offload.enabled = true }
@@ -181,7 +181,7 @@ private struct ChatScreen: View {
             if !canAttach { clearAttachment() }
         }
         .onChange(of: models.projector) { _, _ in if !canAttach { clearAttachment() } }
-        .onChange(of: offload.enabled) { _, _ in
+        return selection.onChange(of: offload.enabled) { _, _ in
             chat.unload()
             if !canAttach { clearAttachment() }
         }
@@ -758,7 +758,7 @@ private struct ChatScreen: View {
 
     @ViewBuilder
     private var modelSelector: some View {
-        if let compute = cloud.compute {
+        if !offload.enabled && cloud.compute != nil {
             Button { togglePicker(.model) } label: {
                 selectorLabel("GPT-OSS 20B · Cloud", symbol: "icloud", expanded: expandedPicker == .model)
             }

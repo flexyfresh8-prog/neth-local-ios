@@ -1,0 +1,123 @@
+#include "ggml-backend.h"
+#include "llama.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+void require(bool valid, const char *message) {
+    if (!valid) throw std::runtime_error(message);
+}
+
+using Model = std::unique_ptr<llama_model, decltype(&llama_model_free)>;
+using Context = std::unique_ptr<llama_context, decltype(&llama_free)>;
+
+struct Sample {
+    std::vector<llama_token> prompt;
+    std::vector<llama_token> greedy;
+    std::vector<float> logits;
+    llama_neth_stream_stats stream{};
+};
+
+Sample generate(const char *path, bool streamed, bool gpu, bool direct) {
+    const llama_model_tensor_buft_override experts[] = {
+        {"\\.ffn_(up|down|gate|gate_up)_(ch|)exps", ggml_backend_cpu_buffer_type()},
+        {nullptr, nullptr},
+    };
+    auto model_params = llama_model_default_params();
+    model_params.n_gpu_layers = gpu ? 999 : 0;
+    model_params.load_mode = streamed ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
+    model_params.use_extra_bufts = false;
+    model_params.no_host = true;
+    if (streamed) {
+        model_params.neth_stream_weights = 512ull * 1024 * 1024;
+        model_params.neth_stream_direct_io = direct;
+        model_params.lazy_mode = LLAMA_LAZY_MODE_ON;
+        if (gpu) model_params.tensor_buft_overrides = experts;
+    }
+    Model model(llama_model_load_from_file(path, model_params), llama_model_free);
+    require(model != nullptr, "MoE fixture failed to load");
+
+    auto params = llama_context_default_params();
+    params.n_ctx = 256;
+    params.n_batch = params.n_ubatch = params.n_outputs_max = 1;
+    params.n_threads = params.n_threads_batch = 2;
+    params.offload_kqv = params.op_offload = gpu;
+    params.moe_cache_size = streamed && gpu ? 2 * 1024 * 1024 : 0;
+    Context ctx(llama_init_from_model(model.get(), params), llama_free);
+    require(ctx != nullptr, "MoE context failed to load");
+
+    const auto *vocab = llama_model_get_vocab(model.get());
+    const std::string prompt = "The quick brown fox crossed the garden.";
+    Sample result;
+    result.prompt.resize(128);
+    const auto n = llama_tokenize(vocab, prompt.data(), prompt.size(), result.prompt.data(),
+                                 result.prompt.size(), true, true);
+    require(n > 0, "Fixture tokenization failed");
+    result.prompt.resize(n);
+    auto *memory = llama_get_memory(ctx.get());
+    require(memory != nullptr, "Fixture context has no memory");
+
+    auto decode = [&](llama_token token) {
+        require(llama_decode(ctx.get(), llama_batch_get_one(&token, 1)) == 0, "Fixture decode failed");
+        llama_synchronize(ctx.get());
+    };
+    for (auto token : result.prompt) decode(token);
+    const int count = llama_vocab_n_tokens(vocab);
+    for (int i = 0; i < 12; ++i) {
+        const auto *logits = llama_get_logits_ith(ctx.get(), -1);
+        require(logits != nullptr, "Fixture read returned no logits");
+        result.logits.insert(result.logits.end(), logits, logits + count);
+        const auto token = llama_token(std::max_element(logits, logits + count) - logits);
+        result.greedy.push_back(token);
+        decode(token);
+    }
+    llama_neth_stream_read(ctx.get(), &result.stream);
+    return result;
+}
+
+void compare(const Sample &baseline, const Sample &streamed, const char *name) {
+    require(baseline.prompt == streamed.prompt, "Tokenizer parity failed");
+    require(baseline.greedy == streamed.greedy, "Greedy token parity failed");
+    require(baseline.logits.size() == streamed.logits.size(), "Logit count mismatch");
+    double max_error = 0;
+    for (size_t i = 0; i < baseline.logits.size(); ++i) {
+        const auto error = std::abs(double(baseline.logits[i]) - streamed.logits[i]);
+        require(std::isfinite(error), "Non-finite logit");
+        max_error = std::max(max_error, error);
+    }
+    require(max_error <= 0.01, "Logit tolerance exceeded");
+    std::printf("%s: %zu tokens, %zu logits, max abs delta %.8g, %llu hits, %llu misses, %llu direct bytes, %llu mapped bytes\n",
+                name, streamed.greedy.size(), streamed.logits.size(), max_error,
+                (unsigned long long) streamed.stream.hits, (unsigned long long) streamed.stream.misses,
+                (unsigned long long) streamed.stream.read_bytes, (unsigned long long) streamed.stream.mapped_bytes);
+}
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    try {
+        llama_backend_init();
+        ggml_backend_load_all();
+        compare(generate(argv[1], false, false, false), generate(argv[1], true, false, false), "CPU mmap");
+        if (llama_supports_gpu_offload()) {
+            const auto reference = generate(argv[1], false, true, false);
+            const auto mapped = generate(argv[1], true, true, false);
+            require(mapped.stream.hits && mapped.stream.misses && mapped.stream.mapped_bytes, "Mapped expert cache did not execute");
+            compare(reference, mapped, "GPU bounded mmap cache");
+            const auto uncached = generate(argv[1], true, true, true);
+            require(uncached.stream.direct && uncached.stream.read_bytes, "Direct expert reads did not execute");
+            compare(reference, uncached, "GPU bounded direct cache");
+        } else {
+            std::puts("GPU cache test skipped because the host has no GPU backend.");
+        }
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+}

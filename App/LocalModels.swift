@@ -69,75 +69,124 @@ struct InstalledModel: Identifiable, Equatable, Sendable {
     var needsOffload: Bool { url.lastPathComponent.lowercased().hasPrefix("qwen4-35b-a3b") }
 }
 
-private final class ModelTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+private final class ModelTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let destination: URL
-    private let resumeFile: URL
+    private let expected: Int64
     private let progress: @Sendable (Int64) -> Void
     private let completion: @Sendable (Result<URL, Error>) -> Void
     private var session: URLSession?
-    private var task: URLSessionDownloadTask?
-    private var result: Result<URL, Error>?
+    private var task: URLSessionDataTask?
+    private var file: FileHandle?
+    private var offset: Int64 = 0
+    private var lastProgress: Int64 = 0
+    private var failure: Error?
 
-    init(destination: URL, resumeFile: URL, progress: @escaping @Sendable (Int64) -> Void,
+    init(destination: URL, expected: Int64, progress: @escaping @Sendable (Int64) -> Void,
          completion: @escaping @Sendable (Result<URL, Error>) -> Void) {
         self.destination = destination
-        self.resumeFile = resumeFile
+        self.expected = expected
         self.progress = progress
         self.completion = completion
     }
 
     func start(url: URL) {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForResource = 8 * 60 * 60
-        configuration.waitsForConnectivity = true
-        let delegateQueue = OperationQueue()
-        delegateQueue.maxConcurrentOperationCount = 1
-        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
-        self.session = session
-        if let resume = try? Data(contentsOf: resumeFile), !resume.isEmpty {
-            try? FileManager.default.removeItem(at: resumeFile)
-            task = session.downloadTask(withResumeData: resume)
-        } else {
-            task = session.downloadTask(with: url)
-        }
-        task?.resume()
-    }
-
-    func cancel() {
-        task?.cancel(byProducingResumeData: { [resumeFile] data in
-            if let data { try? data.write(to: resumeFile, options: .atomic) }
-        })
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
-                    totalBytesExpectedToWrite: Int64) {
-        progress(totalBytesWritten)
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                    didFinishDownloadingTo location: URL) {
-        result = Result {
-            guard let http = downloadTask.response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
-                throw LocalError(message: "The model server returned HTTP \(status).")
+        do {
+            if !FileManager.default.fileExists(atPath: destination.path) {
+                guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
+                    throw LocalError(message: "Could not create the model download file.")
+                }
             }
-            try FileManager.default.moveItem(at: location, to: destination)
-            return destination
+            let file = try FileHandle(forWritingTo: destination)
+            self.file = file
+            offset = Int64(try file.seekToEnd())
+            if offset == expected {
+                complete(nil)
+                return
+            }
+            if offset < 0 || offset > expected {
+                try file.truncate(atOffset: 0)
+                try file.seek(toOffset: 0)
+                offset = 0
+            }
+            lastProgress = offset
+            progress(offset)
+            var request = URLRequest(url: url)
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            if offset > 0 { request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForResource = 8 * 60 * 60
+            configuration.waitsForConnectivity = true
+            let queue = OperationQueue()
+            queue.maxConcurrentOperationCount = 1
+            let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+            self.session = session
+            task = session.dataTask(with: request)
+            task?.resume()
+        } catch { complete(error) }
+    }
+
+    func cancel() { task?.cancel() }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        do {
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            switch http.statusCode {
+            case 206:
+                let range = "bytes \(offset)-\(expected - 1)/\(expected)"
+                guard http.value(forHTTPHeaderField: "Content-Range") == range else {
+                    throw LocalError(message: "The server returned an unexpected resume range.")
+                }
+            case 200:
+                try file?.truncate(atOffset: 0)
+                try file?.seek(toOffset: 0)
+                offset = 0
+                lastProgress = 0
+                progress(offset)
+            default:
+                throw LocalError(message: "The model server returned HTTP \(http.statusCode).")
+            }
+            completionHandler(.allow)
+        } catch {
+            failure = error
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard failure == nil else { return }
+        do {
+            guard offset + Int64(data.count) <= expected else { throw URLError(.badServerResponse) }
+            try file?.write(contentsOf: data)
+            offset += Int64(data.count)
+            if offset - lastProgress >= 4 * 1024 * 1024 || offset == expected {
+                lastProgress = offset
+                progress(offset)
+            }
+        } catch {
+            failure = error
+            dataTask.cancel()
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error {
-            if let resume = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
-                try? resume.write(to: resumeFile, options: .atomic)
-            }
-            try? FileManager.default.removeItem(at: destination)
-            completion(.failure(error))
-        } else {
-            completion(result ?? .failure(LocalError(message: "The download produced no file.")))
+        complete(failure ?? error)
+    }
+
+    private func complete(_ error: Error?) {
+        defer {
+            session?.finishTasksAndInvalidate()
+            session = nil
         }
-        session.finishTasksAndInvalidate()
+        do {
+            try file?.close()
+            file = nil
+            if let error { throw error }
+            guard offset == expected else {
+                throw LocalError(message: "The download was interrupted. Download again to resume.")
+            }
+            completion(.success(destination))
+        } catch { completion(.failure(error)) }
     }
 }
 
@@ -172,7 +221,8 @@ final class LocalModels: ObservableObject {
             values.isExcludedFromBackup = true
             try directory.setResourceValues(values)
             for file in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-            where file.pathExtension == "partial" {
+            where file.pathExtension == "partial"
+                && !ModelAsset.allCases.contains(where: { file.lastPathComponent == $0.filename + ".partial" }) {
                 try? FileManager.default.removeItem(at: file)
             }
             refresh()
@@ -194,11 +244,14 @@ final class LocalModels: ObservableObject {
         let parts = asset.parts
         let pending = parts.filter { !hasPart($0) }
         let needed = pending.reduce(Int64(0)) { $0 + $1.bytes }
-        let resumeExists = pending.contains { FileManager.default.fileExists(atPath: resumeFile($0).path) }
+        let persisted = pending.reduce(Int64(0)) { total, part in
+            let partial = try? partialFile(part).resourceValues(forKeys: [.fileSizeKey]).fileSize
+            return total + min(part.bytes, Int64(partial ?? 0))
+        }
         let free = (try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage
-        if !resumeExists, let free, free < needed + 256 * 1024 * 1024 {
-            problem = "Free at least \(Self.size(needed + 256 * 1024 * 1024)) of iPad storage to download this model."
+        if let free, free < needed - persisted + 256 * 1024 * 1024 {
+            problem = "Free at least \(Self.size(needed - persisted + 256 * 1024 * 1024)) of iPad storage to download this model."
             return
         }
         let id = UUID()
@@ -210,8 +263,8 @@ final class LocalModels: ObservableObject {
         downloadNext(pending[...], completed: completed, total: total, id: id)
     }
 
-    private func resumeFile(_ asset: ModelAsset) -> URL {
-        root.appending(path: "\(asset.rawValue).resume")
+    private func partialFile(_ asset: ModelAsset) -> URL {
+        root.appending(path: asset.filename + ".partial")
     }
 
     private func hasPart(_ asset: ModelAsset) -> Bool {
@@ -225,36 +278,35 @@ final class LocalModels: ObservableObject {
             refresh()
             return
         }
-        let temp = root.appending(path: "\(id.uuidString).partial")
+        let temp = partialFile(part)
         let destination = root.appending(path: part.filename)
-        let resume = resumeFile(part)
-        let transfer = ModelTransfer(destination: temp, resumeFile: resume) { [weak self] bytes in
+        let transfer = ModelTransfer(destination: temp, expected: part.bytes) { [weak self] bytes in
             Task { @MainActor in
                 guard let self, self.downloadID == id else { return }
                 self.fraction = min(1, Double(completed + bytes) / Double(total))
             }
         } completion: { [weak self] result in
             Task { @MainActor in
-                guard let self, self.downloadID == id else {
-                    try? FileManager.default.removeItem(at: temp)
-                    return
-                }
+                guard let self, self.downloadID == id else { return }
                 do {
                     let downloaded = try result.get()
                     self.verifying = true
                     try await Task.detached(priority: .utility) {
-                        try Self.verify(downloaded, asset: part)
+                        do {
+                            try Self.verify(downloaded, asset: part)
+                        } catch {
+                            try? FileManager.default.removeItem(at: downloaded)
+                            throw error
+                        }
                         if FileManager.default.fileExists(atPath: destination.path) {
                             _ = try FileManager.default.replaceItemAt(destination, withItemAt: downloaded)
                         } else {
                             try FileManager.default.moveItem(at: downloaded, to: destination)
                         }
-                        try? FileManager.default.removeItem(at: resume)
                     }.value
                     self.verifying = false
                     self.downloadNext(parts.dropFirst(), completed: completed + part.bytes, total: total, id: id)
                 } catch {
-                    try? FileManager.default.removeItem(at: temp)
                     if (error as? URLError)?.code != .cancelled { self.problem = error.localizedDescription }
                     self.endDownload()
                     self.refresh()
@@ -273,6 +325,10 @@ final class LocalModels: ObservableObject {
     }
 
     func cancelDownload() { transfer?.cancel() }
+
+    func hasPartial(_ asset: ModelAsset) -> Bool {
+        asset.parts.contains { hasPart($0) || FileManager.default.fileExists(atPath: partialFile($0).path) }
+    }
 
     func importGGUF(_ sources: [URL]) {
         guard !importing, !sources.isEmpty else { return }
