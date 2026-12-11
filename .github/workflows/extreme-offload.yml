@@ -1,0 +1,36 @@
+name: Build Extreme Offload IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [extreme-offload]
+
+permissions:
+  contents: read
+
+jobs:
+  ipad:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Show Xcode and iOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Compile and verify ARM64 iPad packages
+        run: bash scripts/build-ipa.sh
+      - name: Checksum
+        working-directory: out
+        run: shasum -a 256 ./*.ipa > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: NethLocal-Extreme-Offload-iPad
+          path: |
+            out/*.ipa
+            out/NethLocal.entitlements
+            out/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
