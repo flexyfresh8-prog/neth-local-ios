@@ -153,6 +153,9 @@ struct ModelPanel: View {
                     if let summary = chat.offloadBenchmarkResult {
                         Text(summary).font(.caption).textSelection(.enabled)
                     }
+                    if let preview = chat.offloadBenchmarkPreview {
+                        Text(preview).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
                     Button(storageTesting ? "Measuring storage…" : "Benchmark model storage") { measureStorage() }
                         .disabled(models.current == nil || inferenceBusy || storageTesting)
                     ForEach(storageResults) { result in
@@ -253,18 +256,20 @@ struct ModelPanel: View {
                 Picker("KV cache", selection: $offload.settings.cache) {
                     ForEach(CachePrecision.allCases) { mode in Text(mode.title).tag(mode) }
                 }
-                Toggle("Metal expert execution", isOn: $offload.settings.metal)
+                Picker("Execution backend", selection: $offload.settings.backend) {
+                    ForEach(OffloadBackend.allCases) { mode in Text(mode.rawValue).tag(mode) }
+                }
                 Picker("Expert reads", selection: $offload.settings.uncachedReads) {
                     Text("Uncached pread").tag(true)
                     Text("Memory mapping").tag(false)
                 }
-                .disabled(!offload.settings.metal)
+                .disabled(!offload.settings.backend.usesMetal)
                 Picker("Read ahead", selection: $offload.settings.readDepth) {
                     ForEach([1, 2, 4, 8], id: \.self) { n in Text("\(n) requests").tag(n) }
                 }
-                .disabled(!offload.settings.metal || !offload.settings.uncachedReads)
+                .disabled(!offload.settings.backend.usesMetal || !offload.settings.uncachedReads)
                 Toggle("Predict frequently used experts", isOn: $offload.settings.predict)
-                    .disabled(!offload.settings.metal || !offload.settings.uncachedReads || offload.settings.readDepth < 2)
+                    .disabled(!offload.settings.backend.usesMetal || !offload.settings.uncachedReads || offload.settings.readDepth < 2)
                 if offload.reducedAfterPressure {
                     Text("Memory pressure reduced the next run’s context, cache and batch. Reapply a preset to reset.")
                         .foregroundStyle(.secondary).font(.caption)

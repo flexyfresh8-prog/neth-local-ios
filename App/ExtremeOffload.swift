@@ -20,6 +20,15 @@ enum OffloadPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum OffloadBackend: String, CaseIterable, Codable, Identifiable, Sendable {
+    case metal = "Maximum Metal"
+    case hybrid = "CPU + Metal"
+    case cpu = "CPU mmap"
+
+    var id: Self { self }
+    var usesMetal: Bool { self != .cpu }
+}
+
 struct OffloadSettings: Codable, Equatable, Sendable {
     var preset: OffloadPreset
     var context: Int
@@ -29,12 +38,12 @@ struct OffloadSettings: Codable, Equatable, Sendable {
     var readDepth = 2
     var predict = false
     var threads = 4
-    var metal = true
+    var backend = OffloadBackend.metal
     var uncachedReads = true
     var cache = CachePrecision.automatic
 
     private enum CodingKeys: String, CodingKey {
-        case preset, context, batch, expertCache, budget, readDepth, predict, threads, metal, uncachedReads, cache
+        case preset, context, batch, expertCache, budget, readDepth, predict, threads, backend, uncachedReads, cache
     }
 }
 
@@ -145,6 +154,15 @@ struct OffloadDiagnostics: View {
                     if s.evicted_layer >= 0 {
                         LabeledContent("Last evicted", value: "Layer \(s.evicted_layer) · expert \(s.evicted_expert)")
                     }
+                }
+                if s.gpu_compute_us > 0 {
+                    LabeledContent("Metal execution", value: String(format: "%.1f ms", Double(s.gpu_compute_us) / 1000))
+                }
+                if s.storage_wait_us > 0 {
+                    LabeledContent("Demand storage wait", value: String(format: "%.1f ms", Double(s.storage_wait_us) / 1000))
+                }
+                if s.cpu_experts > 0 {
+                    LabeledContent("CPU expert misses", value: s.cpu_experts.formatted())
                 }
                 if s.read_us > 0 {
                     let bandwidth = Double(s.read_bytes) / Double(s.read_us)

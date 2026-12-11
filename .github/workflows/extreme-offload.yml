@@ -34,3 +34,32 @@ jobs:
             out/SHA256SUMS
           if-no-files-found: error
           compression-level: 0
+
+  inference:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Compile native Metal test engine
+        run: |
+          engine="$(python3 scripts/prepare-engine.py --ios)"
+          echo "NETH_ENGINE_SOURCE=$engine" >> "$GITHUB_ENV"
+          cmake -S "$engine" -B "$RUNNER_TEMP/nth-native" -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_OPENMP=OFF \
+            -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_MTMD=OFF
+          cmake --build "$RUNNER_TEMP/nth-native" --target llama --parallel 3
+      - name: Check expert parity and benchmark available backends
+        run: |
+          fixture="$RUNNER_TEMP/tiny-granite.gguf"
+          curl --fail --location --retry 3 \
+            'https://huggingface.co/mradermacher/tiny-random-granite-moe-GGUF/resolve/main/tiny-random-granite-moe.Q4_K_S.gguf' \
+            --output "$fixture"
+          printf '%s  %s\n' a87fd841a4c83989b4d8701d0f0b163fbcfb5cfe300073f260fa3652956ac03e "$fixture" | shasum -a 256 -c
+          root="$RUNNER_TEMP/nth-native/bin"
+          xcrun clang++ -std=c++17 -O2 -I "$NETH_ENGINE_SOURCE/include" -I "$NETH_ENGINE_SOURCE/ggml/include" \
+            scripts/check-nth-stream.cpp -L "$root" -Wl,-rpath,"$root" -lllama -lggml -lggml-base \
+            -o "$RUNNER_TEMP/check-nth-stream"
+          "$RUNNER_TEMP/check-nth-stream" "$fixture" "$RUNNER_TEMP/test-activation-profile"

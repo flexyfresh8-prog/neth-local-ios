@@ -29,7 +29,7 @@ typedef void (*NLLoadProgress)(float fraction, void *user);
 
 typedef struct {
     int32_t cache_mib, budget_mib, threads, batch, read_depth;
-    bool direct, predict;
+    bool direct, predict, hybrid;
     const char *profile_path;
     NLLoadProgress loading;
     void *user;
@@ -40,6 +40,7 @@ typedef struct {
     uint64_t hits, misses, evictions, cache_bytes, occupied_bytes;
     uint64_t read_bytes, mapped_bytes, read_us;
     uint64_t requested_bytes, hit_bytes, lru_hit_bytes, prefetch_bytes, prefetch_used_bytes;
+    uint64_t gpu_compute_us, storage_wait_us, cpu_experts;
     int32_t layer, active_count, context, position, generated, prompt_tokens, evicted_layer, evicted_expert;
     uint16_t experts[16];
     uint16_t loaded_mask;

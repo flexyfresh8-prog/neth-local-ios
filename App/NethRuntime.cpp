@@ -215,6 +215,7 @@ static NLRuntime *open_runtime(const char *model_path, int32_t context, bool met
     if (stream) {
         params.n_threads = params.n_threads_batch = std::clamp(stream->threads, 1, 8);
         params.moe_cache_size = expert_cache;
+        params.moe_cache_cpu_share = metal && stream->hybrid ? 0.25f : 0.0f;
         params.neth_stream_profile_file = stream->profile_path;
         params.neth_stream_predict = stream->predict && stream->direct;
 
@@ -783,6 +784,9 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
             data.prefetch_bytes = cache_stats.prefetch_bytes - before_decode.prefetch_bytes;
             data.prefetch_used_bytes = cache_stats.prefetch_used_bytes - before_decode.prefetch_used_bytes;
             data.profile_restored = cache_stats.profile_restored;
+            data.gpu_compute_us = cache_stats.gpu_compute_us - before_decode.gpu_compute_us;
+            data.storage_wait_us = cache_stats.storage_wait_us - before_decode.storage_wait_us;
+            data.cpu_experts = cache_stats.cpu_experts - before_decode.cpu_experts;
             data.direct = cache_stats.direct;
             data.layer = cache_stats.layer;
             data.active_count = cache_stats.active_count;
@@ -903,6 +907,7 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
                "The engine could not evaluate the prompt. Try a shorter context or CPU mode." : evaluation_error.c_str());
         return NL_RETRY;
     }
+    if (runtime->stream_budget) llama_synchronize(context);
     stats->prefill_ms = milliseconds_since(prefill);
     stats->prefill_headroom = nl_available_memory();
     if (runtime->stream_budget) llama_neth_stream_read(context, &before_decode);

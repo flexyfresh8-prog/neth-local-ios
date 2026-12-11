@@ -236,7 +236,7 @@ final class LocalEngine: @unchecked Sendable {
         let localWeights = settings.model.bytes * (localLayers + 4) / 36
         let overhead: Int64 = 440_000_000 + Int64(requestedContext) * cacheBudget * localLayers / 32
         let available = Int64(nl_available_memory())
-        let preferMetal = offload?.metal ?? (!settings.cpuOnly && (available == 0 || available > localWeights + overhead + photoBudget))
+        let preferMetal = offload?.backend.usesMetal ?? (!settings.cpuOnly && (available == 0 || available > localWeights + overhead + photoBudget))
         let useMetal = runtime != nil ? usesMetal : preferMetal
         let routes = useMetal ? [true, false] : [false]
 
@@ -261,8 +261,12 @@ final class LocalEngine: @unchecked Sendable {
             let errorLength = error.count
             let backend: String
             if let offload {
-                backend = metal ? (offload.uncachedReads ? "NTH Stream · Metal" : "NTH Stream · Metal (mmap)")
-                                : "NTH Stream · CPU mmap"
+                if metal {
+                    let execution = offload.backend == .hybrid ? "CPU + Metal" : "Metal"
+                    backend = offload.uncachedReads ? "NTH Stream · \(execution)" : "NTH Stream · \(execution) (mmap)"
+                } else {
+                    backend = "NTH Stream · CPU mmap"
+                }
             } else {
                 backend = shared != nil ? (metal ? "Metal + Windows" : "CPU + Windows") : (metal ? "Metal" : "CPU")
             }
@@ -283,7 +287,7 @@ final class LocalEngine: @unchecked Sendable {
                     defer { free(path) }
                     var options = NLStreamOptions(cache_mib: Int32(offload.expertCache), budget_mib: Int32(offload.budget),
                                                   threads: Int32(offload.threads), batch: Int32(offload.batch), read_depth: Int32(offload.readDepth),
-                                                  direct: offload.uncachedReads, predict: offload.predict,
+                                                  direct: offload.uncachedReads, predict: offload.predict, hybrid: offload.backend == .hybrid,
                                                   profile_path: path.map { UnsafePointer($0) }, loading: receiveModelLoad, user: opaque)
                     runtime = nl_open_stream(settings.model.url.path, Int32(requestedContext), metal, offload.cache.native,
                                              &options, stop.handle, &error, errorLength)

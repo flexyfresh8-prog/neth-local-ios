@@ -18,6 +18,7 @@ final class LocalChat: ObservableObject {
     @Published private(set) var offloadLoading: Double?
     @Published private(set) var benchmarkRunning = false
     @Published private(set) var offloadBenchmarkResult: String?
+    @Published private(set) var offloadBenchmarkPreview: String?
     @Published private(set) var promptMetrics: PromptMetrics?
     @Published private(set) var checkpointNotice: String?
     @Published private(set) var generation = GenerationMetrics()
@@ -414,9 +415,9 @@ final class LocalChat: ObservableObject {
         guard !running, !opening else { return }
         opening = true
         benchmarkRunning = true
-        offloadBenchmarkResult = nil
+        offloadBenchmarkPreview = nil
         let configuration = EngineSettings(model: model, projector: nil, context: settings.context,
-                                           cpuOnly: !settings.metal, thinking: false, cache: settings.cache,
+                                           cpuOnly: !settings.backend.usesMetal, thinking: false, cache: settings.cache,
                                            compactHistory: false, promptCache: .rebuild, windows: nil, cloud: nil,
                                            offload: settings)
         let stop = GenerationStop()
@@ -442,10 +443,27 @@ final class LocalChat: ObservableObject {
                 let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
                 let count = offloadMetrics?.value.generated ?? 0
                 let title = stop.cancelled ? "Benchmark stopped" : "Benchmark completed"
-                offloadBenchmarkResult = title + String(format: " · %d tokens · %.1f seconds including load", count, seconds)
-                    + (preview.isEmpty ? "" : "\n\n" + preview)
+                let execution = profile?.backend ?? settings.backend.rawValue
+                let rate = offloadMetrics?.rate.map { String(format: " · %.2f tok/s", $0) } ?? ""
+                var line = execution + String(format: " · %d tokens · %.1f s including load", count, seconds) + rate
+                if let measured = offloadMetrics?.value {
+                    line += " · peak " + LocalModels.size(Int64(clamping: measured.peak))
+                    if measured.gpu_compute_us > 0 {
+                        line += String(format: " · GPU %.0f ms", Double(measured.gpu_compute_us) / 1000)
+                    }
+                    if measured.storage_wait_us > 0 {
+                        line += String(format: " · storage wait %.0f ms", Double(measured.storage_wait_us) / 1000)
+                    }
+                }
+                if let previous = offloadBenchmarkResult {
+                    offloadBenchmarkResult = previous + "\n" + line
+                } else {
+                    offloadBenchmarkResult = title + "\n" + line
+                }
+                if !preview.isEmpty { offloadBenchmarkPreview = String(preview.prefix(500)) }
             } catch {
-                offloadBenchmarkResult = error.localizedDescription
+                let result = settings.backend.rawValue + " · " + error.localizedDescription
+                offloadBenchmarkResult = [offloadBenchmarkResult, result].compactMap { $0 }.joined(separator: "\n")
             }
         }
     }
