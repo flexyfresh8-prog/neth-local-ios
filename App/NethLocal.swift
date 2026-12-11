@@ -71,7 +71,7 @@ private struct ChatScreen: View {
     }
     private var busy: Bool { chat.running || chat.opening }
     private var canSend: Bool {
-        !busy && !loadingPhoto && (models.current != nil || quattro || cloud.compute != nil)
+        !busy && !loadingPhoto && (models.current != nil || (!offload.enabled && (quattro || cloud.compute != nil)))
             && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || photo != nil)
     }
 

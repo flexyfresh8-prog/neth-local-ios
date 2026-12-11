@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -134,6 +135,12 @@ static NLRuntime *open_runtime(const char *model_path, int32_t context, bool met
         const size_t cap = size_t(std::clamp(stream->budget_mib, 1024, 6144)) * mib;
         const size_t current = nl_physical_footprint();
         const size_t headroom = nl_available_memory();
+#ifdef __APPLE__
+        if (headroom == 0) {
+            report(error, error_size, "iPadOS reports no memory available for Extreme Offload.");
+            return nullptr;
+        }
+#endif
         runtime->stream_budget = headroom ? std::min(cap, current + headroom) : cap;
         if (metal && !llama_supports_gpu_offload()) {
             report(error, error_size, "Metal is unavailable. Switch to the CPU mapped fallback.");
@@ -148,6 +155,7 @@ static NLRuntime *open_runtime(const char *model_path, int32_t context, bool met
         expert_cache = metal ? std::min(size_t(std::clamp(stream->cache_mib, 64, 1536)) * mib, remaining / 3) : 0;
         model_params.neth_stream_weights = remaining - expert_cache;
         model_params.neth_stream_direct_io = stream->direct;
+        model_params.neth_stream_read_depth = std::clamp(stream->read_depth, 1, 8);
         model_params.lazy_mode = LLAMA_LAZY_MODE_ON;
         model_params.use_extra_bufts = false;
         model_params.no_host = true;
@@ -207,6 +215,9 @@ static NLRuntime *open_runtime(const char *model_path, int32_t context, bool met
     if (stream) {
         params.n_threads = params.n_threads_batch = std::clamp(stream->threads, 1, 8);
         params.moe_cache_size = expert_cache;
+        params.neth_stream_profile_file = stream->profile_path;
+        params.neth_stream_predict = stream->predict && stream->direct;
+
         int32_t window = std::clamp(context, 256, 4096);
         const auto batch = std::clamp(stream->batch, 1, 8);
         for (; window >= 256 && !stopped(cancel); window /= 2) {
@@ -611,7 +622,10 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
     llama_set_abort_callback(context, stopped, cancel);
     struct ResetAbort {
         llama_context *context;
-        ~ResetAbort() { llama_set_abort_callback(context, nullptr, nullptr); }
+        ~ResetAbort() {
+            llama_set_abort_callback(context, nullptr, nullptr);
+            llama_neth_stream_save(context);
+        }
     } reset_abort{context};
 
     if (picture == no_picture && runtime->vision) {
@@ -732,6 +746,7 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
     auto first_sample = clock::time_point{};
     llama_neth_stream_stats before_decode{};
     bool memory_stop = false;
+    std::string evaluation_error;
     const auto snapshot = [&](bool force) {
         if (!runtime->stream_budget) return;
         const auto now = clock::now();
@@ -748,6 +763,7 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
         data.position = position;
         data.generated = *generated;
         data.prompt_tokens = stats->prompt_tokens;
+        data.evicted_layer = data.evicted_expert = -1;
         data.prefill_seconds = stats->prefill_ms / 1000;
         data.first_token_seconds = stats->first_token_ms / 1000;
         if (*generated > 0) data.generated_seconds = std::chrono::duration<double>(now - first_sample).count();
@@ -761,10 +777,18 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
             data.read_bytes = cache_stats.read_bytes - before_decode.read_bytes;
             data.mapped_bytes = cache_stats.mapped_bytes - before_decode.mapped_bytes;
             data.read_us = cache_stats.read_us - before_decode.read_us;
+            data.requested_bytes = cache_stats.requested_bytes;
+            data.hit_bytes = cache_stats.hit_bytes;
+            data.lru_hit_bytes = cache_stats.lru_hit_bytes;
+            data.prefetch_bytes = cache_stats.prefetch_bytes - before_decode.prefetch_bytes;
+            data.prefetch_used_bytes = cache_stats.prefetch_used_bytes - before_decode.prefetch_used_bytes;
+            data.profile_restored = cache_stats.profile_restored;
             data.direct = cache_stats.direct;
             data.layer = cache_stats.layer;
             data.active_count = cache_stats.active_count;
             data.loaded_mask = cache_stats.loaded_mask;
+            data.evicted_layer = cache_stats.evicted_layer;
+            data.evicted_expert = cache_stats.evicted_expert;
             std::copy_n(cache_stats.experts, 16, data.experts);
         }
         if (options->stream_progress) options->stream_progress(&data, user);
@@ -830,9 +854,14 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
             }
         }
         if (memory_stop) return -11;
-        const int result = llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-        snapshot(false);
-        return memory_stop ? -11 : result;
+        try {
+            const int result = llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            snapshot(false);
+            return memory_stop ? -11 : result;
+        } catch (const std::exception &error) {
+            evaluation_error = error.what();
+            return -12;
+        }
     };
     if (chunks) {
         if (!stopped(cancel)) {
@@ -870,7 +899,8 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
     }
     if (stopped(cancel)) return NL_STOPPED;
     if (status != 0) {
-        report(error, error_size, "The engine could not evaluate the prompt. Try a shorter context or CPU mode.");
+        report(error, error_size, evaluation_error.empty() ?
+               "The engine could not evaluate the prompt. Try a shorter context or CPU mode." : evaluation_error.c_str());
         return NL_RETRY;
     }
     stats->prefill_ms = milliseconds_since(prefill);
@@ -973,7 +1003,8 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
             runtime->warm = {};
             if (stopped(cancel)) break;
             report(error, error_size, memory_stop ? "Extreme Offload stopped at the app memory limit." :
-                   "The engine stopped while generating. Try a shorter context or CPU mode.");
+                   evaluation_error.empty() ? "The engine stopped while generating. Try a shorter context or CPU mode." :
+                   evaluation_error.c_str());
             return NL_ERROR;
         }
     }

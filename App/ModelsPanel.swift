@@ -259,6 +259,12 @@ struct ModelPanel: View {
                     Text("Memory mapping").tag(false)
                 }
                 .disabled(!offload.settings.metal)
+                Picker("Read ahead", selection: $offload.settings.readDepth) {
+                    ForEach([1, 2, 4, 8], id: \.self) { n in Text("\(n) requests").tag(n) }
+                }
+                .disabled(!offload.settings.metal || !offload.settings.uncachedReads)
+                Toggle("Predict frequently used experts", isOn: $offload.settings.predict)
+                    .disabled(!offload.settings.metal || !offload.settings.uncachedReads || offload.settings.readDepth < 2)
                 if offload.reducedAfterPressure {
                     Text("Memory pressure reduced the next run’s context, cache and batch. Reapply a preset to reset.")
                         .foregroundStyle(.secondary).font(.caption)

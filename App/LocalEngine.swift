@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct EngineSettings: Equatable, Sendable {
@@ -278,9 +279,12 @@ final class LocalEngine: @unchecked Sendable {
             if runtime == nil {
                 continuation.yield(.loading(backend))
                 if let offload {
+                    let path = Self.profilePath(for: settings.model).map { strdup($0) } ?? nil
+                    defer { free(path) }
                     var options = NLStreamOptions(cache_mib: Int32(offload.expertCache), budget_mib: Int32(offload.budget),
-                                                  threads: Int32(offload.threads), batch: Int32(offload.batch),
-                                                  direct: offload.uncachedReads, loading: receiveModelLoad, user: opaque)
+                                                  threads: Int32(offload.threads), batch: Int32(offload.batch), read_depth: Int32(offload.readDepth),
+                                                  direct: offload.uncachedReads, predict: offload.predict,
+                                                  profile_path: path.map { UnsafePointer($0) }, loading: receiveModelLoad, user: opaque)
                     runtime = nl_open_stream(settings.model.url.path, Int32(requestedContext), metal, offload.cache.native,
                                              &options, stop.handle, &error, errorLength)
                 } else if let shared {
@@ -374,6 +378,22 @@ final class LocalEngine: @unchecked Sendable {
             }
             continuation.yield(.finished(reason))
             return
+        }
+    }
+
+    private static func profilePath(for model: InstalledModel) -> String? {
+        var directory = URL.applicationSupportDirectory.appending(path: "ExpertProfiles", directoryHint: .isDirectory)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            var options = URLResourceValues()
+            options.isExcludedFromBackup = true
+            try directory.setResourceValues(options)
+            let version = try model.url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            let key = "\(model.url.path)\n\(model.bytes)\n\(version?.timeIntervalSince1970 ?? 0)"
+            let hash = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+            return directory.appending(path: "\(hash).nth-profile").path
+        } catch {
+            return nil
         }
     }
 

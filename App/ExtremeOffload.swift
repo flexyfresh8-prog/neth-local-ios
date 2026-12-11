@@ -13,9 +13,9 @@ enum OffloadPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     var settings: OffloadSettings {
         switch self {
         case .stability: OffloadSettings(preset: self, context: 512, batch: 1, expertCache: 256, budget: 3200)
-        case .balanced: OffloadSettings(preset: self, context: 1024, batch: 2, expertCache: 384, budget: 3500)
-        case .speed: OffloadSettings(preset: self, context: 1024, batch: 4, expertCache: 640, budget: 3900)
-        case .experimental: OffloadSettings(preset: self, context: 2048, batch: 8, expertCache: 768, budget: 4300)
+        case .balanced: OffloadSettings(preset: self, context: 1024, batch: 2, expertCache: 384, budget: 3500, readDepth: 4, predict: true)
+        case .speed: OffloadSettings(preset: self, context: 1024, batch: 4, expertCache: 640, budget: 3900, readDepth: 8, predict: true)
+        case .experimental: OffloadSettings(preset: self, context: 2048, batch: 8, expertCache: 768, budget: 4300, readDepth: 8, predict: true)
         }
     }
 }
@@ -26,13 +26,15 @@ struct OffloadSettings: Codable, Equatable, Sendable {
     var batch: Int
     var expertCache: Int
     var budget: Int
+    var readDepth = 2
+    var predict = false
     var threads = 4
     var metal = true
     var uncachedReads = true
     var cache = CachePrecision.automatic
 
     private enum CodingKeys: String, CodingKey {
-        case preset, context, batch, expertCache, budget, threads, metal, uncachedReads, cache
+        case preset, context, batch, expertCache, budget, readDepth, predict, threads, metal, uncachedReads, cache
     }
 }
 
@@ -63,6 +65,8 @@ final class OffloadPreferences: ObservableObject {
         safer.context = min(safer.context, 512)
         safer.batch = 1
         safer.expertCache = min(safer.expertCache, 192)
+        safer.readDepth = 1
+        safer.predict = false
         return safer
     }
 
@@ -133,17 +137,30 @@ struct OffloadDiagnostics: View {
             }
             if s.cache_bytes > 0 {
                 LabeledContent("Expert cache", value: "\(size(s.occupied_bytes)) / \(size(s.cache_bytes))")
-                if s.hits + s.misses > 0 {
-                    let hitRate = Double(s.hits) / Double(s.hits + s.misses)
-                    LabeledContent("Cache hits", value: hitRate.formatted(.percent.precision(.fractionLength(1))))
+                if s.requested_bytes > 0 {
+                    let hybrid = (Double(s.hit_bytes) / Double(s.requested_bytes)).formatted(.percent.precision(.fractionLength(1)))
+                    let lru = (Double(s.lru_hit_bytes) / Double(s.requested_bytes)).formatted(.percent.precision(.fractionLength(1)))
+                    LabeledContent("Byte-weighted hits", value: "\(hybrid) hybrid · \(lru) LRU")
                     LabeledContent("Cache evictions", value: s.evictions.formatted())
+                    if s.evicted_layer >= 0 {
+                        LabeledContent("Last evicted", value: "Layer \(s.evicted_layer) · expert \(s.evicted_expert)")
+                    }
                 }
                 if s.read_us > 0 {
                     let bandwidth = Double(s.read_bytes) / Double(s.read_us)
                     LabeledContent("Expert I/O and upload", value: String(format: "%.0f MB/s", bandwidth))
                 }
-                if s.generated > 1, s.read_bytes > 0 {
-                    LabeledContent("Expert reads per token", value: size(s.read_bytes / UInt64(s.generated - 1)))
+                if s.generated > 1, s.read_bytes + s.prefetch_bytes > 0 {
+                    LabeledContent("Expert reads per token", value: size((s.read_bytes + s.prefetch_bytes) / UInt64(s.generated - 1)))
+                }
+                if s.prefetch_bytes > 0 {
+                    LabeledContent("Predictive reads", value: "\(size(s.prefetch_used_bytes)) used · \(size(s.prefetch_bytes)) read")
+                }
+                if s.profile_restored {
+                    LabeledContent("Expert profile", value: "Restored")
+                }
+                if s.read_us > 0 && !s.direct {
+                    Text("The backend switched to mapped expert reads.").font(.caption).foregroundStyle(.secondary)
                 }
                 if s.mapped_bytes > 0 {
                     LabeledContent("Mapped expert bytes copied", value: size(s.mapped_bytes))

@@ -1,5 +1,6 @@
 #include "ggml-backend.h"
 #include "llama.h"
+#include "../Shared/QwenPartition.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -24,7 +25,7 @@ struct Sample {
     llama_neth_stream_stats stream{};
 };
 
-Sample generate(const char *path, bool streamed, bool gpu, bool direct) {
+Sample generate(const char *path, bool streamed, bool gpu, bool direct, const char *profile = nullptr) {
     const llama_model_tensor_buft_override experts[] = {
         {"\\.ffn_(up|down|gate|gate_up)_(ch|)exps", ggml_backend_cpu_buffer_type()},
         {nullptr, nullptr},
@@ -37,6 +38,7 @@ Sample generate(const char *path, bool streamed, bool gpu, bool direct) {
     if (streamed) {
         model_params.neth_stream_weights = 512ull * 1024 * 1024;
         model_params.neth_stream_direct_io = direct;
+        model_params.neth_stream_read_depth = 2;
         model_params.lazy_mode = LLAMA_LAZY_MODE_ON;
         if (gpu) model_params.tensor_buft_overrides = experts;
     }
@@ -48,7 +50,9 @@ Sample generate(const char *path, bool streamed, bool gpu, bool direct) {
     params.n_batch = params.n_ubatch = params.n_outputs_max = 1;
     params.n_threads = params.n_threads_batch = 2;
     params.offload_kqv = params.op_offload = gpu;
-    params.moe_cache_size = streamed && gpu ? 2 * 1024 * 1024 : 0;
+    params.moe_cache_size = streamed && gpu ? (profile ? 44 * 1024 : 2 * 1024 * 1024) : 0;
+    params.neth_stream_profile_file = profile;
+    params.neth_stream_predict = profile != nullptr;
     Context ctx(llama_init_from_model(model.get(), params), llama_free);
     require(ctx != nullptr, "MoE context failed to load");
 
@@ -63,8 +67,13 @@ Sample generate(const char *path, bool streamed, bool gpu, bool direct) {
     auto *memory = llama_get_memory(ctx.get());
     require(memory != nullptr, "Fixture context has no memory");
 
+    std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch(llama_batch_ext_init(ctx.get()), llama_batch_ext_free);
+    require(batch != nullptr, "Fixture batch allocation failed");
+    llama_pos position = 0;
     auto decode = [&](llama_token token) {
-        require(llama_decode(ctx.get(), llama_batch_get_one(&token, 1)) == 0, "Fixture decode failed");
+        llama_batch_ext_clear(batch.get());
+        require(neth::add_token(batch.get(), token, position++, true), "Fixture batch failed");
+        require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "Fixture decode failed");
         llama_synchronize(ctx.get());
     };
     for (auto token : result.prompt) decode(token);
@@ -78,6 +87,7 @@ Sample generate(const char *path, bool streamed, bool gpu, bool direct) {
         decode(token);
     }
     llama_neth_stream_read(ctx.get(), &result.stream);
+    llama_neth_stream_save(ctx.get());
     return result;
 }
 
@@ -96,11 +106,19 @@ void compare(const Sample &baseline, const Sample &streamed, const char *name) {
                 name, streamed.greedy.size(), streamed.logits.size(), max_error,
                 (unsigned long long) streamed.stream.hits, (unsigned long long) streamed.stream.misses,
                 (unsigned long long) streamed.stream.read_bytes, (unsigned long long) streamed.stream.mapped_bytes);
+    const auto & s = streamed.stream;
+    if (s.requested_bytes) {
+        require(s.hit_bytes <= s.requested_bytes && s.lru_hit_bytes <= s.requested_bytes, "Byte counters are inconsistent");
+        std::printf("  byte hit rate %.2f%% hybrid / %.2f%% shadow LRU, evictions %llu, profile %s, prefetch %llu/%llu bytes used/read\n",
+                    100.0*s.hit_bytes/s.requested_bytes, 100.0*s.lru_hit_bytes/s.requested_bytes,
+                    (unsigned long long) s.evictions, s.profile_restored ? "restored" : "cold",
+                    (unsigned long long) s.prefetch_used_bytes, (unsigned long long) s.prefetch_bytes);
+    }
 }
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) return 2;
+    if (argc < 2 || argc > 3) return 2;
     try {
         llama_backend_init();
         ggml_backend_load_all();
@@ -113,6 +131,16 @@ int main(int argc, char **argv) {
             const auto uncached = generate(argv[1], true, true, true);
             require(uncached.stream.direct && uncached.stream.read_bytes, "Direct expert reads did not execute");
             compare(reference, uncached, "GPU bounded direct cache");
+            if (argc == 3) {
+                std::remove(argv[2]);
+                const auto cold = generate(argv[1], true, true, true, argv[2]);
+                require(!cold.stream.profile_restored && cold.stream.evictions > 0, "Cold constrained cache did not evict");
+                compare(reference, cold, "Constrained hybrid, cold profile");
+                const auto warm = generate(argv[1], true, true, true, argv[2]);
+                require(warm.stream.profile_restored, "Activation profile was not restored");
+                compare(reference, warm, "Constrained hybrid, restored profile");
+                std::remove(argv[2]);
+            }
         } else {
             std::puts("GPU cache test skipped because the host has no GPU backend.");
         }
