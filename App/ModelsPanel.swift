@@ -6,6 +6,8 @@ struct ModelPanel: View {
     @ObservedObject var models: LocalModels
     @ObservedObject var windows: WindowsDevices
     @ObservedObject var cloud: NethCloud
+    @ObservedObject var offload: OffloadPreferences
+    @ObservedObject var chat: LocalChat
     @Binding var context: Int
     @Binding var cpuOnly: Bool
     @Binding var thinking: Bool
@@ -26,6 +28,8 @@ struct ModelPanel: View {
     @State private var windowsProblem: String?
     @State private var removal: URL?
     @State private var available = Int64(nl_available_memory())
+    @State private var storageResults: [StorageSample] = []
+    @State private var storageTesting = false
 
     var body: some View {
         NavigationStack {
@@ -52,9 +56,9 @@ struct ModelPanel: View {
                 }
             }
         }
-        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.data]) { result in
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
             switch result {
-            case .success(let url): models.importGGUF(url)
+            case .success(let files): models.importGGUF(files)
             case .failure(let error): models.problem = error.localizedDescription
             }
         }
@@ -93,9 +97,18 @@ struct ModelPanel: View {
             .listRowBackground(NethPalette.surface)
 
             Section {
+                assetRow(.qwen4, detail: "Unsloth · UD-IQ2_XXS · \(LocalModels.size(ModelAsset.qwen4Bytes))")
+                Text("qwen4exp · 2 GGUF shards · \(LocalModels.size(ModelAsset.qwen4Bytes + 256 * 1024 * 1024)) free storage. Experimental on iPad.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Link("Quantization and file details", destination: ModelAsset.qwen4Card).font(.footnote)
+            } header: { Text("Extreme Offload model") }
+            .listRowBackground(NethPalette.surface)
+
+            Section {
                 ForEach(models.installed) { model in
                     Button {
                         models.selectedID = model.id
+                        if model.needsOffload { offload.enabled = true }
                     } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
@@ -121,6 +134,31 @@ struct ModelPanel: View {
                 .disabled(models.importing || inferenceBusy)
             } header: { Text("On this iPad") }
             .listRowBackground(NethPalette.surface)
+
+            offloadControls
+            if offload.enabled {
+                Section {
+                    OffloadDiagnostics(metrics: chat.offloadMetrics, fraction: chat.offloadLoading, backend: chat.profile?.backend)
+                    if chat.benchmarkRunning {
+                        Button("Stop inference benchmark") { chat.stop() }
+                    } else {
+                        Button("Run 32-token offline benchmark") {
+                            guard let model = models.current, let settings = offload.effective else { return }
+                            chat.runOffloadBenchmark(model: model, settings: settings)
+                        }
+                        .disabled(models.current == nil || inferenceBusy || storageTesting)
+                    }
+                    if let summary = chat.offloadBenchmarkResult {
+                        Text(summary).font(.caption).textSelection(.enabled)
+                    }
+                    Button(storageTesting ? "Measuring storage…" : "Benchmark model storage") { measureStorage() }
+                        .disabled(models.current == nil || inferenceBusy || storageTesting)
+                    ForEach(storageResults) { result in
+                        LabeledContent(result.id, value: result.speed)
+                    }
+                } header: { Text("NTH Stream diagnostics") }
+                .listRowBackground(NethPalette.surface)
+            }
 
             Section {
                 Picker("Context", selection: $context) {
@@ -192,6 +230,57 @@ struct ModelPanel: View {
         }
     }
 
+    private var offloadControls: some View {
+        Section {
+            Toggle("Extreme Offload Mode", isOn: $offload.enabled)
+            if offload.enabled {
+                Picker("Preset", selection: Binding(get: { offload.settings.preset }, set: { offload.select($0) })) {
+                    ForEach(OffloadPreset.allCases) { preset in Text(preset.rawValue).tag(preset) }
+                }
+                Stepper("Expert cache · \(offload.settings.expertCache) MiB", value: $offload.settings.expertCache,
+                        in: 64...1536, step: 32)
+                Stepper("Memory budget · \(offload.settings.budget) MiB", value: $offload.settings.budget,
+                        in: 1024...6144, step: 32)
+                Picker("Context", selection: $offload.settings.context) {
+                    ForEach([256, 512, 1024, 2048, 4096], id: \.self) { n in Text("\(n) tokens").tag(n) }
+                }
+                Picker("Prompt batch", selection: $offload.settings.batch) {
+                    ForEach([1, 2, 4, 8], id: \.self) { n in Text(n.formatted()).tag(n) }
+                }
+                Stepper("CPU threads · \(offload.settings.threads)", value: $offload.settings.threads, in: 1...8)
+                Picker("KV cache", selection: $offload.settings.cache) {
+                    ForEach(CachePrecision.allCases) { mode in Text(mode.title).tag(mode) }
+                }
+                Toggle("Metal expert execution", isOn: $offload.settings.metal)
+                Picker("Expert reads", selection: $offload.settings.uncachedReads) {
+                    Text("Uncached pread").tag(true)
+                    Text("Memory mapping").tag(false)
+                }
+                .disabled(!offload.settings.metal)
+                if offload.reducedAfterPressure {
+                    Text("Memory pressure reduced the next run’s context, cache and batch. Reapply a preset to reset.")
+                        .foregroundStyle(.secondary).font(.caption)
+                }
+            }
+        } header: { Text("NTH Stream") } footer: {
+            Text("Runs on the iPad. iPadOS headroom caps the selected budget. Qwen4 uses text input in this mode.")
+        }
+        .listRowBackground(NethPalette.surface)
+        .disabled(inferenceBusy)
+    }
+
+    private func measureStorage() {
+        guard let url = models.current?.url, !storageTesting else { return }
+        storageTesting = true
+        storageResults = []
+        Task {
+            defer { storageTesting = false }
+            do {
+                storageResults = try await Task.detached(priority: .utility) { try OffloadStorageTest.run(url) }.value
+            } catch { models.problem = error.localizedDescription }
+        }
+    }
+
     private func selectBundledModel() {
         if let model = models.installed.first(where: { $0.isPreset }) { models.selectedID = model.id }
     }
@@ -215,7 +304,7 @@ struct ModelPanel: View {
                     }
                 } else if models.activeDownload == asset {
                     if !models.verifying {
-                        Button("Cancel") { models.cancelDownload() }
+                        Button("Pause") { models.cancelDownload() }
                     }
                 } else {
                     Button("Download") { models.download(asset) }

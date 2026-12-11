@@ -35,6 +35,7 @@ private struct ChatScreen: View {
     @StateObject private var windows = WindowsDevices()
     @StateObject private var cloud = NethCloud()
     @StateObject private var chat = LocalChat()
+    @StateObject private var offload = OffloadPreferences()
     @AppStorage("contextSize") private var context = 4096
     @AppStorage("cpuOnly") private var cpuOnly = false
     @AppStorage("thinking") private var thinking = false
@@ -66,7 +67,7 @@ private struct ChatScreen: View {
 
     private var canAttach: Bool {
         models.current?.isPreset == true && models.projector != nil
-            && windows.compute == nil && cloud.compute == nil
+            && windows.compute == nil && cloud.compute == nil && !offload.enabled
     }
     private var busy: Bool { chat.running || chat.opening }
     private var canSend: Bool {
@@ -115,7 +116,7 @@ private struct ChatScreen: View {
                 }
                 .presentationDetents([.large])
             case .models:
-                ModelPanel(models: models, windows: windows, cloud: cloud, context: $context, cpuOnly: $cpuOnly,
+                ModelPanel(models: models, windows: windows, cloud: cloud, offload: offload, chat: chat, context: $context, cpuOnly: $cpuOnly,
                            thinking: $thinking, cache: $cache, compactHistory: $compactHistory,
                            promptCache: $promptCache, active: chat.profile, metrics: chat.promptMetrics,
                            checkpointNotice: chat.checkpointNotice, inferenceBusy: busy,
@@ -168,6 +169,7 @@ private struct ChatScreen: View {
         .onChange(of: models.selectedID) { _, _ in
             chat.unload()
             if models.current?.isPreset != true { windows.choose(nil) }
+            if models.current?.needsOffload == true { offload.enabled = true }
             if !canAttach { clearAttachment() }
         }
         .onChange(of: windows.compute) { _, _ in
@@ -179,6 +181,11 @@ private struct ChatScreen: View {
             if !canAttach { clearAttachment() }
         }
         .onChange(of: models.projector) { _, _ in if !canAttach { clearAttachment() } }
+        .onChange(of: offload.enabled) { _, _ in
+            chat.unload()
+            if !canAttach { clearAttachment() }
+        }
+        .onChange(of: offload.settings) { _, _ in chat.unload() }
         .onChange(of: context) { _, _ in chat.unload() }
         .onChange(of: cache) { _, _ in chat.unload() }
         .onChange(of: cpuOnly) { _, _ in chat.unload() }
@@ -189,6 +196,7 @@ private struct ChatScreen: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            offload.memoryWarning()
             chat.unload()
         }
     }
@@ -896,8 +904,9 @@ private struct ChatScreen: View {
         }
         guard !text.isEmpty || photo != nil else { return }
         expandedPicker = nil
-        let allowWeb = !text.isEmpty && (web || (quattro && QuattroPlan.requestsWeb(text)))
-        let run = RunSettings(effort: effort, quattro: quattro, web: allowWeb, makeFiles: makeFiles)
+        let useQuattro = quattro && !offload.enabled
+        let allowWeb = !offload.enabled && !text.isEmpty && (web || (useQuattro && QuattroPlan.requestsWeb(text)))
+        let run = RunSettings(effort: effort, quattro: useQuattro, web: allowWeb, makeFiles: makeFiles)
         chat.send(text.isEmpty ? "Describe this image." : text, photo: photo,
                   runSettings: run, settings: engineSettings)
         photo = nil
@@ -910,7 +919,7 @@ private struct ChatScreen: View {
     }
 
     private var engineSettings: EngineSettings? {
-        if let compute = cloud.compute {
+        if !offload.enabled, let compute = cloud.compute {
             return EngineSettings(model: Self.cloudModel, projector: nil, context: compute.context, cpuOnly: false,
                                   thinking: thinking, cache: cache, compactHistory: compactHistory,
                                   promptCache: promptCache, windows: nil, cloud: compute)
@@ -919,7 +928,8 @@ private struct ChatScreen: View {
         return EngineSettings(model: model, projector: canAttach ? models.projector : nil,
                               context: context, cpuOnly: cpuOnly, thinking: thinking,
                               cache: cache, compactHistory: compactHistory, promptCache: promptCache,
-                              windows: model.isPreset ? windows.compute : nil, cloud: nil)
+                              windows: model.isPreset && !offload.enabled ? windows.compute : nil, cloud: nil,
+                              offload: offload.effective)
     }
 
     private static let cloudModel = InstalledModel(

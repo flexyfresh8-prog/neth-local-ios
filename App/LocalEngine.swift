@@ -11,6 +11,7 @@ struct EngineSettings: Equatable, Sendable {
     let promptCache: PromptCacheMode
     let windows: WindowsCompute?
     let cloud: CloudCompute?
+    var offload: OffloadSettings? = nil
 }
 
 struct RuntimeProfile: Equatable, Sendable {
@@ -27,6 +28,8 @@ struct RuntimeProfile: Equatable, Sendable {
 enum EngineEvent: Sendable {
     case loading(String)
     case ready(RuntimeProfile)
+    case streamLoading(Double)
+    case streamMetrics(OffloadMetrics)
     case text(String)
     case progress(tokens: Int, seconds: Double)
     case prompt(PromptMetrics)
@@ -88,6 +91,18 @@ private let requestWindowsPrefix: NLPrefix = { tokens, count, position, activati
     return link.compute(tokens: tokens, count: count, position: position, output: activation)
 }
 
+private let receiveModelLoad: NLLoadProgress = { fraction, user in
+    guard let user else { return }
+    let sink = Unmanaged<TokenSink>.fromOpaque(user).takeUnretainedValue()
+    sink.continuation.yield(.streamLoading(Double(fraction)))
+}
+
+private let receiveStreamSnapshot: NLStreamProgress = { snapshot, user in
+    guard let snapshot, let user else { return }
+    let sink = Unmanaged<TokenSink>.fromOpaque(user).takeUnretainedValue()
+    sink.continuation.yield(.streamMetrics(OffloadMetrics(snapshot.pointee)))
+}
+
 final class LocalEngine: @unchecked Sendable {
     private struct RuntimeKey: Equatable {
         let url: URL
@@ -96,6 +111,7 @@ final class LocalEngine: @unchecked Sendable {
         let vision: Bool
         let cache: CachePrecision
         let windows: WindowsCompute?
+        let offload: OffloadSettings?
     }
 
     private let work = DispatchQueue(label: "com.neth.local.inference", qos: .userInitiated)
@@ -202,11 +218,15 @@ final class LocalEngine: @unchecked Sendable {
 
     private func generate(_ request: ModelRequest, settings: EngineSettings, stop: GenerationStop,
                           continuation: AsyncThrowingStream<EngineEvent, Error>.Continuation) throws {
-        let shared = settings.windows
-        let requestedContext = shared == nil ? settings.context : min(settings.context, WindowsCompute.maxContext)
+        let offload = settings.offload
+        if settings.model.needsOffload && offload == nil {
+            throw LocalError(message: "Enable Extreme Offload Mode in Models to run Qwen4.")
+        }
+        let shared = offload == nil ? settings.windows : nil
+        let requestedContext = offload?.context ?? (shared == nil ? settings.context : min(settings.context, WindowsCompute.maxContext))
         let vision = shared == nil && settings.projector != nil && request.history.contains { $0.photo != nil }
         let key = RuntimeKey(url: settings.model.url, context: requestedContext, cpuOnly: settings.cpuOnly,
-                             vision: vision, cache: settings.cache, windows: shared)
+                             vision: vision, cache: settings.cache, windows: shared, offload: offload)
         if runtimeKey != key { releaseRuntime() }
 
         let photoBudget: Int64 = vision ? 1_210_000_000 : 0
@@ -215,7 +235,7 @@ final class LocalEngine: @unchecked Sendable {
         let localWeights = settings.model.bytes * (localLayers + 4) / 36
         let overhead: Int64 = 440_000_000 + Int64(requestedContext) * cacheBudget * localLayers / 32
         let available = Int64(nl_available_memory())
-        let preferMetal = !settings.cpuOnly && (available == 0 || available > localWeights + overhead + photoBudget)
+        let preferMetal = offload?.metal ?? (!settings.cpuOnly && (available == 0 || available > localWeights + overhead + photoBudget))
         let useMetal = runtime != nil ? usesMetal : preferMetal
         let routes = useMetal ? [true, false] : [false]
 
@@ -238,7 +258,13 @@ final class LocalEngine: @unchecked Sendable {
         for metal in routes {
             var error = [CChar](repeating: 0, count: 512)
             let errorLength = error.count
-            let backend = shared != nil ? (metal ? "Metal + Windows" : "CPU + Windows") : (metal ? "Metal" : "CPU")
+            let backend: String
+            if let offload {
+                backend = metal ? (offload.uncachedReads ? "NTH Stream · Metal" : "NTH Stream · Metal (mmap)")
+                                : "NTH Stream · CPU mmap"
+            } else {
+                backend = shared != nil ? (metal ? "Metal + Windows" : "CPU + Windows") : (metal ? "Metal" : "CPU")
+            }
             let link = shared.map { WindowsLink(device: $0.device, stop: stop) }
             if let link {
                 continuation.yield(.loading("Windows link"))
@@ -251,7 +277,13 @@ final class LocalEngine: @unchecked Sendable {
             }
             if runtime == nil {
                 continuation.yield(.loading(backend))
-                if let shared {
+                if let offload {
+                    var options = NLStreamOptions(cache_mib: Int32(offload.expertCache), budget_mib: Int32(offload.budget),
+                                                  threads: Int32(offload.threads), batch: Int32(offload.batch),
+                                                  direct: offload.uncachedReads, loading: receiveModelLoad, user: opaque)
+                    runtime = nl_open_stream(settings.model.url.path, Int32(requestedContext), metal, offload.cache.native,
+                                             &options, stop.handle, &error, errorLength)
+                } else if let shared {
                     runtime = nl_open_shared(settings.model.url.path, Int32(requestedContext), metal, settings.cache.native,
                                              Int32(shared.layers), stop.handle, &error, errorLength)
                 } else {
@@ -286,7 +318,7 @@ final class LocalEngine: @unchecked Sendable {
             let cache = nl_context_cache(runtime) == 1 ? "Q4" : nl_context_cache(runtime) == 2 ? "Q8" : "F16"
             let profile = RuntimeProfile(backend: backend, context: context, cache: cache)
             continuation.yield(.ready(profile))
-            let reuse = shared == nil && settings.model.isPreset && !vision && settings.promptCache != .rebuild
+            let reuse = offload == nil && shared == nil && settings.model.isPreset && !vision && settings.promptCache != .rebuild
             if reuse, settings.promptCache == .storage, let activeConversation {
                 activeCheckpoint = checkpoints.location(conversation: activeConversation, profile: profile)
             } else {
@@ -309,7 +341,8 @@ final class LocalEngine: @unchecked Sendable {
                                        checkpoint_path: checkpoint.map { UnsafePointer($0) },
                                        deterministic: false,
                                        prefix: link == nil ? nil : requestWindowsPrefix,
-                                       prefix_user: link.map { Unmanaged.passUnretained($0).toOpaque() })
+                                       prefix_user: link.map { Unmanaged.passUnretained($0).toOpaque() },
+                                       stream_progress: offload == nil ? nil : receiveStreamSnapshot)
             var generated: Int32 = 0
             var finish: Int32 = 0
             var stats = NLPromptStats()
@@ -324,6 +357,7 @@ final class LocalEngine: @unchecked Sendable {
                 continue
             }
             guard status == NL_OK || status == NL_STOPPED else {
+                if offload != nil { releaseRuntime() }
                 let message = String(cString: error)
                 throw LocalError(message: message.isEmpty ? "Local generation failed." : message)
             }

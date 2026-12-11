@@ -14,14 +14,17 @@
 
 #ifdef __APPLE__
 #include <os/proc.h>
+#include <mach/mach.h>
 #endif
 
 #if __has_include(<llama/llama.h>)
 #include <llama/llama.h>
+#include <llama/ggml-backend.h>
 #include <llama/mtmd.h>
 #include <llama/mtmd-helper.h>
 #else
 #include "llama.h"
+#include "ggml-backend.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #endif
@@ -43,6 +46,8 @@ struct NLRuntime {
     std::string projector;
     bool qwen = false;
     bool metal = false;
+    size_t stream_budget = 0;
+    size_t peak = 0;
     int32_t windows_layers = 0;
     int32_t cache = 3;
     NLWarmPrompt warm;
@@ -57,6 +62,17 @@ struct NLRuntime {
 size_t nl_available_memory() {
 #ifdef __APPLE__
     return os_proc_available_memory();
+#else
+    return 0;
+#endif
+}
+
+size_t nl_physical_footprint() {
+#ifdef __APPLE__
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    return task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count)
+        == KERN_SUCCESS ? info.phys_footprint : 0;
 #else
     return 0;
 #endif
@@ -84,7 +100,8 @@ static int32_t threads() {
 }
 
 static NLRuntime *open_runtime(const char *model_path, int32_t context, bool metal, int32_t cache,
-                              int32_t windows_layers, NLCancel *cancel, char *error, size_t error_size) {
+                              int32_t windows_layers, NLCancel *cancel, char *error, size_t error_size,
+                              const NLStreamOptions *stream = nullptr) {
     static std::once_flag backend;
     std::call_once(backend, [] {
         llama_backend_init();
@@ -99,10 +116,62 @@ static NLRuntime *open_runtime(const char *model_path, int32_t context, bool met
     model_params.load_mode = LLAMA_LOAD_MODE_MMAP;
     model_params.progress_callback = loading;
     model_params.progress_callback_user_data = cancel;
+    constexpr size_t mib = 1024 * 1024;
+    constexpr size_t compute_reserve = 448 * mib;
+    struct LoadState {
+        NLCancel *cancel;
+        const NLStreamOptions *options;
+        NLRuntime *runtime;
+        bool memory_stop = false;
+    } load{cancel, stream, runtime.get()};
+    size_t expert_cache = 0;
+    const llama_model_tensor_buft_override experts[] = {
+        {"\\.ffn_(up|down|gate|gate_up)_(ch|)exps", ggml_backend_cpu_buffer_type()},
+        {nullptr, nullptr},
+    };
+    if (stream) {
+        const size_t cap = size_t(std::clamp(stream->budget_mib, 1024, 6144)) * mib;
+        const size_t current = nl_physical_footprint();
+        const size_t headroom = nl_available_memory();
+        runtime->stream_budget = headroom ? std::min(cap, current + headroom) : cap;
+        if (metal && !llama_supports_gpu_offload()) {
+            report(error, error_size, "Metal is unavailable. Switch to the CPU mapped fallback.");
+            return nullptr;
+        }
+        const size_t reserved = compute_reserve + current;
+        if (runtime->stream_budget <= reserved + 192 * mib) {
+            report(error, error_size, "The device reports too little free application memory for Extreme Offload.");
+            return nullptr;
+        }
+        const size_t remaining = runtime->stream_budget - reserved;
+        expert_cache = metal ? std::min(size_t(std::clamp(stream->cache_mib, 64, 1536)) * mib, remaining / 3) : 0;
+        model_params.neth_stream_weights = remaining - expert_cache;
+        model_params.neth_stream_direct_io = stream->direct;
+        model_params.lazy_mode = LLAMA_LAZY_MODE_ON;
+        model_params.use_extra_bufts = false;
+        model_params.no_host = true;
+        model_params.load_mtp = false;
+        if (metal) model_params.tensor_buft_overrides = experts;
+        model_params.progress_callback_user_data = &load;
+        model_params.progress_callback = [](float fraction, void *data) {
+            auto &state = *static_cast<LoadState *>(data);
+            if (stopped(state.cancel)) return false;
+            const size_t footprint = nl_physical_footprint();
+            state.runtime->peak = std::max(state.runtime->peak, footprint);
+            if (footprint && footprint + 192 * mib > state.runtime->stream_budget) {
+                state.memory_stop = true;
+                return false;
+            }
+            if (state.options->loading) state.options->loading(fraction, state.options->user);
+            return true;
+        };
+    }
     runtime->model = llama_model_load_from_file(model_path, model_params);
     if (stopped(cancel)) return nullptr;
     if (!runtime->model) {
-        report(error, error_size, "The engine could not load this GGUF.");
+        report(error, error_size, load.memory_stop ? "Extreme Offload stopped before reaching the memory budget." :
+               stream ? "Could not load the streaming GGUF. Check all shards and the memory budget." :
+               "The engine could not load this GGUF.");
         return nullptr;
     }
     if (llama_model_has_encoder(runtime->model)) {
@@ -112,7 +181,13 @@ static NLRuntime *open_runtime(const char *model_path, int32_t context, bool met
 
     char arch[32] = {};
     llama_model_meta_val_str(runtime->model, "general.architecture", arch, sizeof(arch));
-    runtime->qwen = std::strcmp(arch, "qwen35") == 0 || std::strcmp(arch, "qwen35moe") == 0;
+    const bool qwen4 = std::strcmp(arch, "qwen4exp") == 0;
+    if (qwen4 && !stream) {
+        report(error, error_size, "Enable Extreme Offload Mode for Qwen4.");
+        return nullptr;
+    }
+    if (stream && !llama_model_n_params(runtime->model)) return nullptr;
+    runtime->qwen = qwen4 || std::strcmp(arch, "qwen35") == 0 || std::strcmp(arch, "qwen35moe") == 0;
     runtime->metal = metal;
     runtime->windows_layers = windows_layers;
     if (windows_layers && (std::strcmp(arch, "qwen35") != 0 ||
@@ -128,6 +203,40 @@ static NLRuntime *open_runtime(const char *model_path, int32_t context, bool met
     params.n_threads_batch = threads();
     params.offload_kqv = metal;
     params.op_offload = metal;
+    if (stream) {
+        params.n_threads = params.n_threads_batch = std::clamp(stream->threads, 1, 8);
+        params.moe_cache_size = expert_cache;
+        int32_t window = std::clamp(context, 256, 4096);
+        const auto batch = std::clamp(stream->batch, 1, 8);
+        for (; window >= 256 && !stopped(cancel); window /= 2) {
+            params.n_ctx = window;
+            for (int ubatch = batch; ubatch >= 1 && !stopped(cancel); ubatch /= 2) {
+                params.n_batch = params.n_ubatch = ubatch;
+                const int preferred = cache == 0 ? 2 : cache;
+                for (const int precision : {preferred, 3}) {
+                    auto candidate = params;
+                    if (precision != 3) {
+                        candidate.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                        candidate.type_k = candidate.type_v = precision == 1 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
+                    }
+                    runtime->context = llama_init_from_model(runtime->model, candidate);
+                    if (runtime->context) {
+                        const auto footprint = nl_physical_footprint();
+                        runtime->peak = std::max(runtime->peak, footprint);
+                        if (!footprint || footprint + 96 * mib < runtime->stream_budget) {
+                            runtime->cache = precision;
+                            return runtime.release();
+                        }
+                        llama_free(runtime->context);
+                        runtime->context = nullptr;
+                    }
+                    if (precision == 3 && preferred == 3) break;
+                }
+            }
+        }
+        report(error, error_size, "Extreme Offload could not fit the context and expert cache. Try a lower batch, smaller cache, or CPU mapped fallback.");
+        return nullptr;
+    }
     const auto available = nl_available_memory();
     constexpr size_t working_reserve = 268435456;
     // The Qwen3.5 4B checkpoint uses 32 KiB/token in F16 across its attention layers.
@@ -181,6 +290,12 @@ static NLRuntime *open_runtime(const char *model_path, int32_t context, bool met
 NLRuntime *nl_open(const char *model_path, int32_t context, bool metal, int32_t cache,
                   NLCancel *cancel, char *error, size_t error_size) {
     return open_runtime(model_path, context, metal, cache, 0, cancel, error, error_size);
+}
+
+NLRuntime *nl_open_stream(const char *model_path, int32_t context, bool metal, int32_t cache,
+                          const NLStreamOptions *options, NLCancel *cancel, char *error, size_t error_size) {
+    if (!options) return nullptr;
+    return open_runtime(model_path, context, metal, cache, 0, cancel, error, error_size, options);
 }
 
 NLRuntime *nl_open_shared(const char *model_path, int32_t context, bool metal, int32_t cache,
@@ -582,6 +697,46 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
     llama_pos position = 0;
     int32_t status = 0;
     const auto prefill = clock::now();
+    auto last_snapshot = clock::time_point{};
+    auto first_sample = clock::time_point{};
+    llama_neth_stream_stats before_decode{};
+    bool memory_stop = false;
+    const auto snapshot = [&](bool force) {
+        if (!runtime->stream_budget) return;
+        const auto now = clock::now();
+        if (!force && now - last_snapshot < std::chrono::milliseconds(250)) return;
+        last_snapshot = now;
+        NLStreamSnapshot data{};
+        data.available = nl_available_memory();
+        data.footprint = nl_physical_footprint();
+        runtime->peak = std::max(runtime->peak, size_t(data.footprint));
+        data.peak = runtime->peak;
+        memory_stop = data.footprint && (data.footprint + 96 * 1024 * 1024 > runtime->stream_budget
+            || data.available < 96 * 1024 * 1024);
+        data.context = capacity;
+        data.position = position;
+        data.generated = *generated;
+        data.prefill_seconds = stats->prefill_ms / 1000;
+        data.first_token_seconds = stats->first_token_ms / 1000;
+        if (*generated > 0) data.generated_seconds = std::chrono::duration<double>(now - first_sample).count();
+        llama_neth_stream_stats cache_stats{};
+        if (llama_neth_stream_read(context, &cache_stats)) {
+            data.hits = cache_stats.hits;
+            data.misses = cache_stats.misses;
+            data.evictions = cache_stats.evictions;
+            data.cache_bytes = cache_stats.cache_bytes;
+            data.occupied_bytes = cache_stats.occupied_bytes;
+            data.read_bytes = cache_stats.read_bytes - before_decode.read_bytes;
+            data.mapped_bytes = cache_stats.mapped_bytes - before_decode.mapped_bytes;
+            data.read_us = cache_stats.read_us - before_decode.read_us;
+            data.direct = cache_stats.direct;
+            data.layer = cache_stats.layer;
+            data.active_count = cache_stats.active_count;
+            data.loaded_mask = cache_stats.loaded_mask;
+            std::copy_n(cache_stats.experts, 16, data.experts);
+        }
+        if (options->stream_progress) options->stream_progress(&data, user);
+    };
     stats->prompt_tokens = used;
     const auto &previous = runtime->warm.tokens;
     if (reuse && !previous.empty() && previous.size() <= static_cast<size_t>(stable)
@@ -642,7 +797,10 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
                                           start + i, logits && i + 1 == count)) return -1;
             }
         }
-        return llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (memory_stop) return -11;
+        const int result = llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        snapshot(false);
+        return memory_stop ? -11 : result;
     };
     if (chunks) {
         if (!stopped(cancel)) {
@@ -674,6 +832,10 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
         }
     }
     if (status != 0) runtime->warm = {};
+    if (memory_stop) {
+        report(error, error_size, "Extreme Offload stopped at the app memory limit.");
+        return NL_ERROR;
+    }
     if (stopped(cancel)) return NL_STOPPED;
     if (status != 0) {
         report(error, error_size, "The engine could not evaluate the prompt. Try a shorter context or CPU mode.");
@@ -681,6 +843,8 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
     }
     stats->prefill_ms = milliseconds_since(prefill);
     stats->prefill_headroom = nl_available_memory();
+    if (runtime->stream_budget) llama_neth_stream_read(context, &before_decode);
+    snapshot(true);
 
     std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(
         llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free);
@@ -762,7 +926,10 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
         }
         pending += piece;
         const auto sampled_at = clock::now();
-        if (*generated == 0) stats->first_token_ms = std::chrono::duration<double, std::milli>(sampled_at - start).count();
+        if (*generated == 0) {
+            first_sample = sampled_at;
+            stats->first_token_ms = std::chrono::duration<double, std::milli>(sampled_at - start).count();
+        }
         ++*generated;
         ++charged;
         decode.sample(sampled_at, *generated);
@@ -773,10 +940,12 @@ int32_t nl_generate(NLRuntime *runtime, const NLMessage *messages, size_t count,
         if (!add_token(token, true) || evaluate_batch(true) != 0) {
             runtime->warm = {};
             if (stopped(cancel)) break;
-            report(error, error_size, "The engine stopped while generating. Try a shorter context or CPU mode.");
+            report(error, error_size, memory_stop ? "Extreme Offload stopped at the app memory limit." :
+                   "The engine stopped while generating. Try a shorter context or CPU mode.");
             return NL_ERROR;
         }
     }
+    snapshot(true);
     // Continue can regenerate an unfinished UTF-8 scalar from the last valid text.
     emit_text(pending, chunk, user);
     if (stopped(cancel)) *finish = NL_FINISH_STOPPED;

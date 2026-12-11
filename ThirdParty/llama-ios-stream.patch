@@ -1,0 +1,446 @@
+diff --git a/include/llama.h b/include/llama.h
+index b4a6ee6..a0e963d 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -358,6 +358,11 @@ extern "C" {
+         // override key-value pairs of the model meta data
+         const struct llama_model_kv_override * kv_overrides;
+ 
++        int32_t neth_partition;
++        // Maximum bytes of wired model weights in streaming mode. Zero keeps the standard loader.
++        size_t neth_stream_weights;
++        // Use uncached aligned reads for expert misses, or mapped reads into the same bounded cache.
++        bool neth_stream_direct_io;
+         // Keep the booleans together to avoid misalignment during copy-by-value.
+         bool vocab_only;      // only load the vocabulary, no weights
+         bool check_tensors;   // validate model tensor data
+@@ -1143,6 +1148,17 @@ extern "C" {
+     // and is not necessary to call it explicitly in most cases
+     LLAMA_API void llama_synchronize(struct llama_context * ctx);
+ 
++    struct llama_neth_stream_stats {
++        uint64_t hits, misses, evictions;
++        uint64_t cache_bytes, occupied_bytes, mapped_bytes, read_bytes, read_us;
++        int32_t layer, active_count;
++        uint16_t experts[16];
++        uint16_t loaded_mask;
++        bool direct;
++    };
++    // Read from the thread that decodes this context.
++    LLAMA_API bool llama_neth_stream_read(const struct llama_context * ctx, struct llama_neth_stream_stats * out);
++
+     // Token logits obtained from the last call to llama_decode()
+     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
+     // in the order they have appeared in the batch.
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index c4032da..d2ce7a6 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -607,6 +607,9 @@ llama_context::llama_context(
+ 
+         if (cparams.moe_cache_size > 0) {
+             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
++            if (model.neth_stream_weights() && !moe_cache->covers_batch(cparams.n_ubatch)) {
++                throw std::runtime_error("NTH Stream cache cannot cover every expert layer at this batch size");
++            }
+         }
+ 
+         sched_reserve();
+@@ -4742,6 +4745,16 @@ bool llama_get_causal_attn(const llama_context * ctx) {
+     return ctx->get_causal_attn();
+ }
+ 
++bool llama_context::neth_stream_read(llama_neth_stream_stats & out) const {
++    if (!moe_cache) return false;
++    moe_cache->neth_stats(out);
++    return true;
++}
++
++bool llama_neth_stream_read(const llama_context * ctx, llama_neth_stream_stats * out) {
++    return ctx && out && ctx->neth_stream_read(*out);
++}
++
+ void llama_synchronize(llama_context * ctx) {
+     ctx->synchronize();
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe..cdbafce 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -350,6 +350,11 @@ private:
+     llama_memory_ptr memory;
+     llama_moe_cache_ptr moe_cache;
+ 
++public:
++    bool neth_stream_read(llama_neth_stream_stats & out) const;
++
++private:
++
+     // decode output (2-dimensional array: [n_outputs][n_vocab])
+     buffer_view<float> logits = {nullptr, 0};
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index ea1f654..bde6fb1 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2025,7 +2025,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_prec_policy(ml);
+ 
+-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
++    const size_t stream_limit = neth_stream_weights();
++    size_t wired_bytes = 0;
++    ml.init_mappings(stream_limit == 0, use_mlock ? &pimpl->mlock_mmaps : nullptr);
++    const auto reserve_wired = [&](size_t count) {
++        if (stream_limit && count > stream_limit - wired_bytes) {
++            throw std::runtime_error("NTH Stream: resident model weights exceed the configured memory budget");
++        }
++        wired_bytes += count;
++    };
+     pimpl->mappings.reserve(ml.mappings.size());
+ 
+     // create the backend buffers
+@@ -2079,6 +2087,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+                 void * addr = ml.mappings.at(idx)->addr();
+ 
+                 for (const auto & range : ml.get_mapping_ranges(idx, ctx)) {
++                    if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++                        // Metal wraps only this context's file ranges, never the host experts or the lazy table.
++                        reserve_wired(range.last - range.first + 32768);
++                    }
+                     ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(dev, (char *) addr + range.first, range.last - range.first, max_size);
+                     if (buf == nullptr) {
+                         throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
+@@ -2094,6 +2106,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
+                 }
+             } else {
++                if (stream_limit) {
++                    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
++                        reserve_wired(GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), ggml_backend_buft_get_alignment(buft)));
++                    }
++                }
+                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+             }
+             if (buf == nullptr) {
+@@ -3462,10 +3479,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                         // DSA layers keep a K-only MLA cache plus a per-token indexer key cache,
+                         // the KDA layers stay recurrent
+                         filter_attn = [&](uint32_t il) {
+-                            return il < hparams.n_layer() && !hparams.is_recr(il);
++                            return il < hparams.n_layer() && neth_has_layer(il) && !hparams.is_recr(il);
+                         };
+                         filter_recr = [&](uint32_t il) {
+-                            return il < hparams.n_layer() && hparams.is_recr(il);
++                            return il < hparams.n_layer() && neth_has_layer(il) && hparams.is_recr(il);
+                         };
+                         filter_idx = [&](uint32_t il) {
+                             return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il);
+@@ -3483,16 +3500,16 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
+                                arch == LLM_ARCH_ZONOS3) {
+                         filter_attn = [&](uint32_t il) {
+-                            return il < hparams.n_layer() && !hparams.is_recr(il);
++                            return il < hparams.n_layer() && neth_has_layer(il) && !hparams.is_recr(il);
+                         };
+                         filter_recr = [&](uint32_t il) {
+-                            return il < hparams.n_layer() && hparams.is_recr(il);
++                            return il < hparams.n_layer() && neth_has_layer(il) && hparams.is_recr(il);
+                         };
+ 
+                         if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
+                             // QSA runs on the dense-attention layers only
+                             filter_idx = [&](uint32_t il) {
+-                                return il < hparams.n_layer() && !hparams.is_recr(il);
++                                return il < hparams.n_layer() && neth_has_layer(il) && !hparams.is_recr(il);
+                             };
+                         }
+ 
+@@ -3717,6 +3734,9 @@ llama_model_params llama_model_default_params() {
+         /*.progress_callback           =*/ nullptr,
+         /*.progress_callback_user_data =*/ nullptr,
+         /*.kv_overrides                =*/ nullptr,
++        /*.neth_partition              =*/ 0,
++        /*.neth_stream_weights         =*/ 0,
++        /*.neth_stream_direct_io       =*/ false,
+         /*.vocab_only                  =*/ false,
+         /*.check_tensors               =*/ false,
+         /*.use_extra_bufts             =*/ true,
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 9cff654..e675e71 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1034,6 +1034,13 @@ struct llama_model {
+     const float * tensor_split() const;
+ 
+     uint32_t n_gpu_layers() const;
++    size_t neth_stream_weights() const { return params.neth_stream_weights; }
++    bool neth_stream_direct_io() const { return params.neth_stream_direct_io; }
++    int32_t neth_partition() const { return params.neth_partition; }
++    bool neth_has_layer(uint32_t il) const {
++        const auto cut = neth_partition();
++        return cut == 0 || (cut > 0 ? il < uint32_t(cut) : il >= uint32_t(-cut));
++    }
+     llama_split_mode split_mode() const;
+     llama_load_mode  load_mode()  const;
+     bool no_alloc() const;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 9899c77..b972170 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cerrno>
++#include <chrono>
+ #include <cmath>
+ #include <condition_variable>
+ #include <cstdio>
+@@ -508,7 +509,10 @@ struct moe_cache_reader {
+     std::vector<file> files;
+     std::unordered_map<ggml_backend_t, stage> stages;
+     bool   ok    = true; // false after a failed read, then the uploads read through mmap
+-    size_t bytes = 0;    // read with direct I/O
++    size_t bytes = 0;    // requested from direct I/O, including page alignment
++    uint64_t mapped_bytes = 0;
++    uint64_t read_us = 0;
++    bool allow_buffered = false;
+ 
+     // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
+     std::vector<std::thread> workers;
+@@ -523,13 +527,14 @@ struct moe_cache_reader {
+ 
+     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
+ #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
++        allow_buffered = model.neth_stream_weights() && !model.neth_stream_direct_io();
+         size_t align_max = 1;
+         for (const auto & m : model.get_mappings()) {
+ #if defined(__APPLE__)
+             // no O_DIRECT: F_NOCACHE skips the page cache, the reads stay page aligned
+             auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", false);
+             const size_t align  = (size_t) sysconf(_SC_PAGESIZE);
+-            const bool   direct = fcntl(f->file_id(), F_NOCACHE, 1) != -1;
++            const bool   direct = allow_buffered || fcntl(f->file_id(), F_NOCACHE, 1) != -1;
+ #else
+             auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", true);
+             const size_t align  = f->read_alignment();
+@@ -694,10 +699,12 @@ struct moe_cache_reader {
+ 
+     // the ranges outside of the mappings with direct I/O are uploaded from their source
+     void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
++        const auto started = std::chrono::steady_clock::now();
+         const auto it = stages.find(backend);
+         if (!ok || it == stages.end()) {
+             for (const range & r : ranges) {
+                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
++                mapped_bytes += r.size;
+             }
+             return;
+         }
+@@ -709,6 +716,7 @@ struct moe_cache_reader {
+             const file * f = find(r.src, r.size);
+             if (f == nullptr) {
+                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
++                mapped_bytes += r.size;
+                 continue;
+             }
+             for (size_t done = 0; done < r.size; ) {
+@@ -765,13 +773,16 @@ struct moe_cache_reader {
+                     ggml_backend_event_record(s.event, backend);
+                 }
+                 s.busy = true;
+-                bytes += p.n;
++                bytes += p.n_need;
+             } else {
+                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
++                mapped_bytes += p.n;
+             }
+         }
+ 
+         st.next = (st.next + n_disp) % st.slots.size();
++        read_us += std::chrono::duration_cast<std::chrono::microseconds>(
++                std::chrono::steady_clock::now() - started).count();
+     }
+ };
+ 
+@@ -1007,6 +1018,10 @@ struct llama_moe_cache::impl {
+ 
+     int32_t n_expert_used;
+ 
++    llama_neth_stream_stats telemetry = {};
++    bool stream_mode = false;
++    std::vector<int32_t> stream_layers;
++
+     stats stats_small; // up to 8 tokens per ubatch
+     stats stats_large;
+     stats stats_copy;  // experts copied from the cache for large batches
+@@ -1042,6 +1057,7 @@ struct llama_moe_cache::impl {
+ 
+     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
++        stream_mode = model.neth_stream_weights() != 0;
+         for (size_t i = 0; i < backends.size(); ++i) {
+             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
+             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+@@ -1064,6 +1080,7 @@ struct llama_moe_cache::impl {
+         for (size_t il = 0; il < model.layers.size(); ++il) {
+             std::vector<llama_moe_cache_scales> scales;
+             auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
++            if (!experts.empty()) stream_layers.push_back(int32_t(il));
+             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+                 continue;
+             }
+@@ -1419,8 +1436,10 @@ struct llama_moe_cache::impl {
+             }
+             const size_t mem_before = llama_moe_cache_mem_available();
+             size_t newly_pinned = 0;
+-            for (const auto & [reg, experts] : reg_experts) {
+-                newly_pinned += pins.pin(model, reg, experts, mappings);
++            if (!stream_mode) {
++                for (const auto & [reg, experts] : reg_experts) {
++                    newly_pinned += pins.pin(model, reg, experts, mappings);
++                }
+             }
+ 
+             // when the unpinned mmap'd experts do not fit in the remaining page cache, read them with direct I/O
+@@ -1458,6 +1477,7 @@ struct llama_moe_cache::impl {
+                 LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
+                     mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
+                     env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
++                if (stream_mode) direct_io = model.neth_stream_direct_io();
+                 if (direct_io) {
+                     std::vector<ggml_backend_t> cache_backends;
+                     for (const device & d : devices) {
+@@ -1866,6 +1886,7 @@ struct llama_moe_cache::impl {
+             l.cpu_acc = acc & 0xffff;
+             return (size_t) (acc >> 16);
+         };
++        const auto occupied_before = g.lru.n_filled;
+         size_t n_hit = 0;
+         if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+@@ -1923,6 +1944,18 @@ struct llama_moe_cache::impl {
+         st.misses += fills.size() + cpu.size();
+         st.cpu    += cpu.size();
+         st.bytes  += bytes;
++        if (stream_mode) {
++            telemetry.layer = il;
++            telemetry.active_count = int32_t(std::min<size_t>(ids.size(), 16));
++            telemetry.loaded_mask = 0;
++            telemetry.evictions += fills.size() - (g.lru.n_filled - occupied_before);
++            for (int32_t i = 0; i < telemetry.active_count; ++i) {
++                telemetry.experts[i] = uint16_t(ids[i]);
++                if (std::any_of(fills.begin(), fills.end(), [&](const auto & f) { return f.expert == ids[i]; })) {
++                    telemetry.loaded_mask |= uint16_t(1u << i);
++                }
++            }
++        }
+ 
+         // the next copy synchronizes the backend before it changes the slot map again
+         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+@@ -2141,3 +2174,28 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
+     }
+     return res;
+ }
++
++bool llama_moe_cache::covers_batch(int64_t tokens) const {
++    return !pimpl->stream_layers.empty() &&
++        std::all_of(pimpl->stream_layers.begin(), pimpl->stream_layers.end(), [&](int32_t il) {
++            return pimpl->get_slot_map(il, tokens, pimpl->n_expert_used, false) != nullptr;
++        });
++}
++
++void llama_moe_cache::neth_stats(llama_neth_stream_stats & out) const {
++    out = pimpl->telemetry;
++    out.hits = pimpl->stats_small.hits + pimpl->stats_large.hits;
++    out.misses = pimpl->stats_small.misses + pimpl->stats_large.misses;
++    for (const auto & d : pimpl->devices) out.cache_bytes += d.buf_size;
++    for (const auto & g : pimpl->groups) {
++        for (const auto * t : g.ref) out.occupied_bytes += t->nb[2]*g.lru.n_filled;
++    }
++    if (const auto & r = pimpl->reader) {
++        out.direct = r->ok;
++        out.read_bytes = r->bytes;
++        out.read_us = r->read_us;
++        out.mapped_bytes = r->mapped_bytes;
++    } else {
++        out.mapped_bytes = pimpl->stats_small.bytes + pimpl->stats_large.bytes;
++    }
++}
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 781d413..c8afd02 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -7,6 +7,7 @@
+ #include <vector>
+ 
+ struct llama_model;
++struct llama_neth_stream_stats;
+ struct llm_graph_context;
+ 
+ // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
+@@ -84,6 +85,8 @@ public:
+     void flush_uploads(ggml_backend_t backend);
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
++    bool covers_batch(int64_t tokens) const;
++    void neth_stats(llama_neth_stream_stats & out) const;
+ 
+ private:
+     struct impl;
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index c01e9fc..5501687 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -1,7 +1,13 @@
+ #include "models.h"
++
++#include <stdexcept>
+ #include "llama-memory-recurrent.h"
+ 
+ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
++    const auto cut = neth_partition();
++    if (cut && (hparams.n_layer() != 32 || hparams.n_embd != 2560 || cut < -16 || cut > 16 || cut % 4 != 0)) {
++        throw std::runtime_error("unsupported Neth Local Qwen3.5 partition");
++    }
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
+ 
+@@ -138,7 +144,7 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
+     };
+ 
+     for (int i = 0; i < n_layer; ++i) {
+-        load_block_trunk(i, trunk_flags);
++        load_block_trunk(i, neth_has_layer(i) ? trunk_flags : trunk_flags | TENSOR_SKIP);
+     }
+     for (int i = n_layer; i < n_layer_all; ++i) {
+         load_block_mtp(i);
+@@ -168,10 +174,13 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+     auto * inp = build_inp_mem_hybrid();
+ 
+     ggml_tensor * inp_pos     = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    const int cut = model.neth_partition();
++    ggml_tensor * inp_out_ids = cut > 0 ? nullptr : build_inp_out_ids();
+ 
+     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
+-    for (int il = 0; il < n_layer; ++il) {
++    const int first_layer = cut < 0 ? -cut : 0;
++    const int end_layer = cut > 0 ? cut : n_layer;
++    for (int il = first_layer; il < end_layer; ++il) {
+         res->t_layer_inp[il] = inpL;
+ 
+         ggml_tensor * inpSA = inpL;
+@@ -221,6 +230,12 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+         inpL = cur;
+     }
+     cur = inpL;
++    if (cut > 0) {
++        res->t_embd = cur;
++        cb(cur, "neth_stage_output", -1);
++        ggml_build_forward_expand(gf, cur);
++        return;
++    }
+ 
+     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+ 

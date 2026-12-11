@@ -14,6 +14,10 @@ final class LocalChat: ObservableObject {
     @Published private(set) var activeEffort: EffortPreset?
     @Published private(set) var activeReplyID: Int64?
     @Published private(set) var profile: RuntimeProfile?
+    @Published private(set) var offloadMetrics: OffloadMetrics?
+    @Published private(set) var offloadLoading: Double?
+    @Published private(set) var benchmarkRunning = false
+    @Published private(set) var offloadBenchmarkResult: String?
     @Published private(set) var promptMetrics: PromptMetrics?
     @Published private(set) var checkpointNotice: String?
     @Published private(set) var generation = GenerationMetrics()
@@ -357,9 +361,16 @@ final class LocalChat: ObservableObject {
             switch event {
             case .loading(let backend):
                 profile = nil
+                offloadMetrics = nil
+                offloadLoading = nil
                 if !keepActivity { activity = "Loading model · \(backend)" }
             case .ready(let active):
+                offloadLoading = nil
                 profile = active
+            case .streamLoading(let fraction):
+                offloadLoading = fraction
+            case .streamMetrics(let metrics):
+                offloadMetrics = metrics
             case .text(let part):
                 if !received && !keepActivity { activity = part.hasPrefix("<think>") ? "Reasoning" : "Writing reply" }
                 if activity == "Reasoning" && part.contains("</think>") { activity = "Writing reply" }
@@ -399,6 +410,46 @@ final class LocalChat: ObservableObject {
         String(text.prefix(420)).replacingOccurrences(of: "<", with: "‹").replacingOccurrences(of: "\0", with: "")
     }
 
+    func runOffloadBenchmark(model: InstalledModel, settings: OffloadSettings) {
+        guard !running, !opening else { return }
+        opening = true
+        benchmarkRunning = true
+        offloadBenchmarkResult = nil
+        let configuration = EngineSettings(model: model, projector: nil, context: settings.context,
+                                           cpuOnly: !settings.metal, thinking: false, cache: settings.cache,
+                                           compactHistory: false, promptCache: .rebuild, windows: nil, cloud: nil,
+                                           offload: settings)
+        let stop = GenerationStop()
+        activeStop = stop
+        engine.unload()
+        run = Task {
+            defer {
+                benchmarkRunning = false
+                opening = false
+                offloadLoading = nil
+                activeStop = nil
+                run = nil
+            }
+            let clock = ContinuousClock()
+            let start = clock.now
+            let text = "Explain, in three short sentences, how a bicycle stays upright while moving."
+            let request = ModelRequest(history: [ChatMessage(role: .user, text: text)], limit: 32)
+            var preview = ""
+            do {
+                _ = try await readStream(request, in: "__nth_offload_benchmark__", settings: configuration,
+                                         stop: stop, keepActivity: true) { preview += $0 }
+                let elapsed = start.duration(to: clock.now).components
+                let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+                let count = offloadMetrics?.value.generated ?? 0
+                let title = stop.cancelled ? "Benchmark stopped" : "Benchmark completed"
+                offloadBenchmarkResult = title + String(format: " · %d tokens · %.1f seconds including load", count, seconds)
+                    + (preview.isEmpty ? "" : "\n\n" + preview)
+            } catch {
+                offloadBenchmarkResult = error.localizedDescription
+            }
+        }
+    }
+
     func stop() {
         activeStop?.request()
         run?.cancel()
@@ -408,6 +459,8 @@ final class LocalChat: ObservableObject {
         stop()
         engine.unload()
         profile = nil
+        offloadMetrics = nil
+        offloadLoading = nil
     }
 
     func saveAndUnload() async {

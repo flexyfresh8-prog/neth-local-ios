@@ -13,7 +13,7 @@ unsigned="$output/NethLocal-v$version-unsigned.ipa"
 impactor="$output/NethLocal-v$version-Impactor.ipa"
 
 mkdir -p "$work" "$output"
-source="$(python3 scripts/prepare-engine.py)"
+source="$(python3 scripts/prepare-engine.py --ios)"
 framework="$source/build-ios-device/framework/llama.framework"
 if [[ ! -f "$framework/llama" ]]; then
     (cd "$source" && bash build-xcframework.sh ios-device)
