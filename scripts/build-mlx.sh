@@ -32,12 +32,13 @@ cd "$root"
 
 # Harvest the static libraries of every package target into one archive.
 # The same library can appear in several build folders; keep one copy of each.
-declare -A harvested=()
+# (macOS still ships bash 3.2, so no associative arrays here.)
 libraries=()
+seen=" "
 while IFS= read -r -d '' archive; do
     name="$(basename "$archive")"
-    [ -n "${harvested[$name]:-}" ] && continue
-    harvested["$name"]=1
+    case "$seen" in *" $name "*) continue ;; esac
+    seen="$seen $name "
     libraries+=("$archive")
 done < <(find "$derived/Build" -name '*.a' -print0 | sort -z)
 if [ "${#libraries[@]}" -eq 0 ]; then
