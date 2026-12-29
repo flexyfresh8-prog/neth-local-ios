@@ -20,30 +20,36 @@ swift build -c release --swift-sdk "$sdk" --product NethMLX
 products="$(swift build -c release --swift-sdk "$sdk" --show-bin-path)"
 cd "$root"
 
-# Harvest the static libraries of every package target into one archive.
-# The same library can appear in several build folders; keep one copy of each.
-# (macOS still ships bash 3.2, so no associative arrays here.)
-libraries=()
-seen=" "
-while IFS= read -r -d '' archive; do
-    name="$(basename "$archive")"
-    case "$seen" in *" $name "*) continue ;; esac
-    seen="$seen $name "
-    libraries+=("$archive")
-done < <(find "$products" -name '*.a' -print0 | sort -z)
-if [ "${#libraries[@]}" -eq 0 ]; then
-    echo "No static libraries were produced by the MLX build." >&2
+# Harvest the compiled objects of every package target into one static
+# archive. The swift-sdk build may produce per-target archives or plain
+# object folders; take both, and never the mlx-check executable's objects.
+objects=()
+while IFS= read -r -d '' object; do
+    case "$object" in */mlx-check.build/*) continue ;; esac
+    objects+=("$object")
+done < <(find "$products" \( -name '*.a' -o -name '*.o' \) -print0 | sort -z)
+if [ "${#objects[@]}" -eq 0 ]; then
+    echo "No compiled objects were produced by the MLX build." >&2
+    echo "The build reported its products in: $products" >&2
+    find "$package/.build" -maxdepth 3 -type d | head -20 >&2
     exit 1
 fi
-xcrun libtool -static -o "$output/libNethMLXAll.a" "${libraries[@]}"
-echo "merged ${#libraries[@]} static libraries: $(du -h "$output/libNethMLXAll.a" | cut -f1)"
+xcrun libtool -static -o "$output/libNethMLXAll.a" "${objects[@]}"
+echo "merged ${#objects[@]} compiled objects: $(du -h "$output/libNethMLXAll.a" | cut -f1)"
 
-# Collect one copy of every Swift module the app needs to import.
+# Collect one copy of every Swift module the app needs to import. SwiftPM
+# writes each module as a directory (or a single file in older layouts).
 while IFS= read -r -d '' module; do
     name="$(basename "$module" .swiftmodule)"
-    rm -rf "$output/Modules/$name.swiftmodule"
-    cp -R "$module" "$output/Modules/$name.swiftmodule"
-done < <(find "$products/Modules" -name '*.swiftmodule' -type d -print0 2>/dev/null || true)
+    destination="$output/Modules/$name.swiftmodule"
+    rm -rf "$destination"
+    if [ -d "$module" ]; then
+        cp -R "$module" "$destination"
+    else
+        mkdir -p "$destination"
+        cp "$module" "$destination/"
+    fi
+done < <(find "$products" -name '*.swiftmodule' -print0 2>/dev/null || true)
 for required in NethMLX MLX MLXLLM MLXLMCommon Tokenizers; do
     if [ ! -d "$output/Modules/$required.swiftmodule" ]; then
         echo "The MLX build did not produce the $required module." >&2
