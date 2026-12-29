@@ -51,6 +51,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/huggingface/swift-transformers", exact: "{st}"),
+        .package(url: "https://github.com/apple/swift-numerics", exact: "1.0.2"),
     ],
     targets: [
         .binaryTarget(name: "Cmlx", path: "Vendor/Cmlx.xcframework"),
@@ -59,7 +60,13 @@ let package = Package(
         .binaryTarget(name: "MLXOptimizers", path: "Vendor/MLXOptimizers.xcframework"),
         .target(
             name: "MLXLMCommon",
-            dependencies: [.byName(name: "MLX"), .byName(name: "MLXNN"), .byName(name: "MLXOptimizers")],
+            dependencies: [
+                .byName(name: "MLX"),
+                .byName(name: "MLXNN"),
+                .byName(name: "MLXOptimizers"),
+                .byName(name: "Cmlx"),
+                .product(name: "Numerics", package: "swift-numerics"),
+            ],
             path: "Vendor/MLXLMCommon",
             exclude: ["README.md", "Documentation.docc"]
         ),
@@ -69,6 +76,8 @@ let package = Package(
                 .byName(name: "MLX"),
                 .byName(name: "MLXNN"),
                 .byName(name: "MLXOptimizers"),
+                .byName(name: "Cmlx"),
+                .product(name: "Numerics", package: "swift-numerics"),
                 "MLXLMCommon",
             ],
             path: "Vendor/MLXLLM",
@@ -76,12 +85,23 @@ let package = Package(
         ),
         .target(
             name: "NethMLX",
-            dependencies: ["MLXLLM", .product(name: "Tokenizers", package: "swift-transformers")],
+            dependencies: [
+                "MLXLLM",
+                .byName(name: "MLX"),
+                .byName(name: "Cmlx"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+                .product(name: "Numerics", package: "swift-numerics"),
+            ],
             path: "Sources/NethMLX"
         ),
         .executableTarget(
             name: "mlx-check",
-            dependencies: ["NethMLX"],
+            dependencies: [
+                "NethMLX",
+                .byName(name: "MLX"),
+                .byName(name: "Cmlx"),
+                .product(name: "Numerics", package: "swift-numerics"),
+            ],
             path: "checks/mlx-check"
         ),
     ]
