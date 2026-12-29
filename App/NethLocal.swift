@@ -43,6 +43,7 @@ private struct ChatScreen: View {
     @AppStorage("promptCacheMode") private var promptCache = PromptCacheMode.storage
     @AppStorage("effortPreset") private var effort = EffortPreset.balanced
     @AppStorage("quattroEnabled") private var quattro = false
+    @AppStorage("localEngine") private var localEngine = LocalEngineChoice.automatic
     @Environment(\.scenePhase) private var scene
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -69,8 +70,16 @@ private struct ChatScreen: View {
             && windows.compute == nil && cloud.compute == nil
     }
     private var busy: Bool { chat.running || chat.opening }
+    // The selected model when the chosen local engine can run it.
+    private var effectiveModel: InstalledModel? {
+        models.current.flatMap { localEngine.allows($0.format) ? $0 : nil }
+    }
+    // Quattro tools use grammar-constrained llama.cpp output.
+    private var quattroAvailable: Bool {
+        cloud.compute != nil || effectiveModel?.format != .mlx
+    }
     private var canSend: Bool {
-        !busy && !loadingPhoto && (models.current != nil || quattro || cloud.compute != nil)
+        !busy && !loadingPhoto && (effectiveModel != nil || quattro || cloud.compute != nil)
             && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || photo != nil)
     }
 
@@ -116,7 +125,7 @@ private struct ChatScreen: View {
                 .presentationDetents([.large])
             case .models:
                 ModelPanel(models: models, windows: windows, cloud: cloud, context: $context, cpuOnly: $cpuOnly,
-                           thinking: $thinking, cache: $cache, compactHistory: $compactHistory,
+                           engine: $localEngine, thinking: $thinking, cache: $cache, compactHistory: $compactHistory,
                            promptCache: $promptCache, active: chat.profile, metrics: chat.promptMetrics,
                            checkpointNotice: chat.checkpointNotice, inferenceBusy: busy,
                            unload: { chat.unload() }, saveAndUnload: { await chat.saveAndUnload() },
@@ -182,6 +191,7 @@ private struct ChatScreen: View {
         .onChange(of: context) { _, _ in chat.unload() }
         .onChange(of: cache) { _, _ in chat.unload() }
         .onChange(of: cpuOnly) { _, _ in chat.unload() }
+        .onChange(of: localEngine) { _, _ in chat.unload() }
         .onChange(of: promptCache) { _, mode in chat.setPromptCache(mode) }
         .onChange(of: scene) { _, phase in
             if phase == .background {
@@ -468,7 +478,7 @@ private struct ChatScreen: View {
 
     @ViewBuilder
     private var quickActions: some View {
-        quickAction("Draft a note", symbol: "doc.badge.plus", available: models.current != nil || cloud.compute != nil) {
+        quickAction("Draft a note", symbol: "doc.badge.plus", available: effectiveModel != nil || cloud.compute != nil) {
             quattro = true
             makeFiles = true
             if draft.isEmpty { draft = "/file Notes.md " }
@@ -477,7 +487,7 @@ private struct ChatScreen: View {
         quickAction("Research a topic", symbol: "globe") {
             web = true
             makeFiles = false
-            if models.current == nil { quattro = true }
+            if effectiveModel == nil { quattro = true }
             if draft.isEmpty { draft = "Find reliable sources about " }
             typing = true
         }
@@ -642,7 +652,7 @@ private struct ChatScreen: View {
                     .textFieldStyle(.plain)
                     .lineLimit(1...maxLines)
                     .focused($typing)
-                    .disabled(models.current == nil && !quattro && cloud.compute == nil)
+                    .disabled(effectiveModel == nil && !quattro && cloud.compute == nil)
                     .padding(.horizontal, 8)
                     .padding(.top, 7)
                     .frame(minHeight: maxLines <= 3 ? 36 : 51, alignment: .topLeading)
@@ -687,6 +697,7 @@ private struct ChatScreen: View {
             quattro.toggle()
             if !quattro { makeFiles = false }
         }
+        .disabled(!quattroAvailable)
         .accessibilityHint("Enable the on-device tool agent for the main chat.")
         chip("Web", icon: "globe", active: web) { web.toggle() }
             .accessibilityHint("Send the next search query to the web search provider.")
@@ -857,7 +868,7 @@ private struct ChatScreen: View {
     }
 
     private var composerPlaceholder: String {
-        if models.current == nil && !quattro {
+        if effectiveModel == nil && !quattro {
             return cloud.compute == nil ? "Choose a model to start" : "Ask GPT-OSS 20B on Neth Cloud"
         }
         return quattro ? "Give Quattro a task" : "Describe a task or ask a question"
@@ -915,7 +926,7 @@ private struct ChatScreen: View {
                                   thinking: thinking, cache: cache, compactHistory: compactHistory,
                                   promptCache: promptCache, windows: nil, cloud: compute)
         }
-        guard let model = models.current else { return nil }
+        guard let model = effectiveModel else { return nil }
         return EngineSettings(model: model, projector: canAttach ? models.projector : nil,
                               context: context, cpuOnly: cpuOnly, thinking: thinking,
                               cache: cache, compactHistory: compactHistory, promptCache: promptCache,
@@ -925,7 +936,7 @@ private struct ChatScreen: View {
     private static let cloudModel = InstalledModel(
         title: "GPT-OSS 20B · Cloud",
         url: URL(fileURLWithPath: "/NethCloud/GPT-OSS-20B-Uncensored-HauhauCS-MXFP4-Aggressive.gguf"),
-        bytes: 12_109_565_888, isPreset: false)
+        bytes: 12_109_565_888, isPreset: false, format: .gguf)
 
     private func continueReply(_ reply: ChatMessage) {
         typing = false

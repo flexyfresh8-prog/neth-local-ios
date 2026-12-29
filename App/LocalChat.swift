@@ -24,6 +24,7 @@ final class LocalChat: ObservableObject {
 
     private let archive = ChatArchive()
     private let engine = LocalEngine()
+    private let mlx = MlxLocalEngine()
     private let searcher = WebSearch()
     private let workspace = ChatWorkspace()
     private lazy var agent = QuattroAgent(tools: QuattroTools(archive: archive, workspace: workspace, searcher: searcher))
@@ -222,7 +223,7 @@ final class LocalChat: ObservableObject {
             let cutoff = history.first?.id ?? task.id
             async let notes = archive.recall(task.text, in: id, before: cutoff)
             async let compacted = compactedHistory(in: id, before: cutoff, enabled: settings?.compactHistory == true)
-            let toolMode = reply.metadata?.quattro == true
+            let toolMode = reply.metadata?.quattro == true && settings?.model.format != .mlx
             let isProject = reply.metadata?.project != nil
             let hasReply = !ReplyContinuation.visible(reply.text).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if toolMode, !resuming || isProject || (!hasReply && reply.metadata?.trace.isEmpty == true) {
@@ -353,7 +354,10 @@ final class LocalChat: ObservableObject {
         var received = false
         var previousPasses = generation
         var lastSample: (tokens: Int, seconds: Double)?
-        for try await event in engine.stream(request, in: id, settings: settings, stop: stop) {
+        let events = settings.model.format == .mlx
+            ? mlx.stream(request, settings: settings, stop: stop)
+            : engine.stream(request, in: id, settings: settings, stop: stop)
+        for try await event in events {
             switch event {
             case .loading(let backend):
                 profile = nil
@@ -407,6 +411,7 @@ final class LocalChat: ObservableObject {
     func unload() {
         stop()
         engine.unload()
+        mlx.unload()
         profile = nil
     }
 

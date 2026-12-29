@@ -8,6 +8,7 @@ struct ModelPanel: View {
     @ObservedObject var cloud: NethCloud
     @Binding var context: Int
     @Binding var cpuOnly: Bool
+    @Binding var engine: LocalEngineChoice
     @Binding var thinking: Bool
     @Binding var cache: CachePrecision
     @Binding var compactHistory: Bool
@@ -21,6 +22,7 @@ struct ModelPanel: View {
     let clearCheckpoints: () async -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var showImporter = false
+    @State private var showMLXImporter = false
     @State private var showWindowsPairing = false
     @State private var showCloudPairing = false
     @State private var windowsProblem: String?
@@ -55,6 +57,12 @@ struct ModelPanel: View {
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.data]) { result in
             switch result {
             case .success(let url): models.importGGUF(url)
+            case .failure(let error): models.problem = error.localizedDescription
+            }
+        }
+        .fileImporter(isPresented: $showMLXImporter, allowedContentTypes: [.folder]) { result in
+            switch result {
+            case .success(let url): models.importMLX(url)
             case .failure(let error): models.problem = error.localizedDescription
             }
         }
@@ -93,14 +101,15 @@ struct ModelPanel: View {
             .listRowBackground(NethPalette.surface)
 
             Section {
-                ForEach(models.installed) { model in
+                ForEach(models.installed.filter { engine.allows($0.format) }) { model in
                     Button {
                         models.selectedID = model.id
                     } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(model.title).foregroundStyle(.primary)
-                                Text(LocalModels.size(model.bytes)).font(.caption).foregroundStyle(.secondary)
+                                Text("\(model.format.title) · \(LocalModels.size(model.bytes))")
+                                    .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
                             if models.selectedID == model.id {
@@ -116,13 +125,26 @@ struct ModelPanel: View {
                 Button {
                     showImporter = true
                 } label: {
-                    Label(models.importing ? "Importing…" : "Import GGUF", systemImage: "folder")
+                    Label("Import GGUF for llama.cpp", systemImage: "folder")
                 }
                 .disabled(models.importing || inferenceBusy)
-            } header: { Text("On this iPad") }
+                Button {
+                    showMLXImporter = true
+                } label: {
+                    Label(models.importing ? "Importing…" : "Import MLX model folder", systemImage: "folder.badge.gearshape")
+                }
+                .disabled(models.importing || inferenceBusy)
+            } header: { Text("On this iPad") } footer: {
+                Text("MLX folders come from mlx-community conversions and hold config.json, a tokenizer and safetensors weights.")
+            }
             .listRowBackground(NethPalette.surface)
 
             Section {
+                Picker("Local engine", selection: $engine) {
+                    ForEach(LocalEngineChoice.allCases) { choice in
+                        Text(choice.title).tag(choice)
+                    }
+                }
                 Picker("Context", selection: $context) {
                     Text("512 tokens").tag(512)
                     Text("1,024 tokens").tag(1024)
@@ -143,12 +165,15 @@ struct ModelPanel: View {
                     .tint(NethPalette.muted)
                 Toggle("Thinking mode", isOn: $thinking)
                     .tint(NethPalette.muted)
-                Toggle("CPU only", isOn: $cpuOnly)
-                    .tint(NethPalette.muted)
+                if engine != .mlx {
+                    Toggle("CPU only", isOn: $cpuOnly)
+                        .tint(NethPalette.muted)
+                }
                 if let active {
                     LabeledContent("Active context", value: active.detail)
                 }
             } header: { Text("Inference") } footer: {
+                Text("Automatic runs GGUF files on llama.cpp and MLX folders on MLX. MLX uses the GPU through Metal; storage offloading and shared Windows compute stay with llama.cpp.")
                 Text("Q4 and Q8 compress the bundled Qwen model’s active attention cache. iPadOS memory can reduce the actual context. Older chat excerpts are stored on disk.")
                 if available > 0 {
                     Text("iPadOS reports \(LocalModels.size(available)) of additional memory available to this app.")

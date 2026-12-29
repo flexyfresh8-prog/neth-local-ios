@@ -9,3 +9,6 @@ __pycache__/
 tests/fixtures/
 tests/.cache/
 tests/bench-server.log
+Packages/NethMLX/Vendor/
+Packages/NethMLX/Package.swift
+Packages/NethMLX/.build/

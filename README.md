@@ -1,8 +1,8 @@
 # Neth Local
 
-Neth Local runs GGUF models on the iPad with llama.cpp. It downloads the HauhauCS Qwen3.5 4B Uncensored Q4_K_M checkpoint and an optional vision projector from Hugging Face. Both downloads are pinned to a specific revision and checked by SHA-256 before installation. The app supports local inference, shared text inference with a paired Windows computer, and remote inference on a cloud GPU (Neth Cloud, new in v3.7.0).
+Neth Local runs GGUF models on the iPad with llama.cpp and MLX models with the MLX engine. It downloads the HauhauCS Qwen3.5 4B Uncensored Q4_K_M checkpoint and an optional vision projector from Hugging Face. Both downloads are pinned to a specific revision and checked by SHA-256 before installation. The app supports local inference, shared text inference with a paired Windows computer, and remote inference on a cloud GPU (Neth Cloud, new in v3.7.0).
 
-**New in v3.9.0:** automatic storage offloading runs mixture-of-experts models that are larger than iPad memory — a 36B MoE works on a simple iPad. When the weights do not fit in RAM, the engine keeps attention, shared experts, norms and embeddings resident and reads the routed experts from storage on demand, so only the hot part of the model occupies memory. The header shows **Storage** as the active backend and the first reply is slower while pages come in. No settings change is needed; the engine decides per model and device. **New in v3.8.2:** cloud context can now run at 10k+ tokens — the Colab notebook negotiates a 16,384-token window automatically (with an out-of-memory fallback ladder and a hard 10,240-token floor), the app shows the server's real context window and clamps requests to it, and native GPT-OSS tool calls are surfaced with their names and arguments. **NethHost v2.0.0** (new) is the autonomous coding host for Windows: see [docs/NETH_HOST.md](docs/NETH_HOST.md).
+**New in v3.10.0:** the MLX engine. Import an MLX model folder (from an mlx-community conversion) and it runs through Metal with the MLX framework — often faster than llama.cpp for models that fit in memory. **Local engine** in Models & context picks Automatic (the model's format decides), llama.cpp or MLX. **New in v3.9.0:** automatic storage offloading runs mixture-of-experts models that are larger than iPad memory — a 36B MoE works on a simple iPad. When the weights do not fit in RAM, the llama.cpp engine keeps attention, shared experts, norms and embeddings resident and reads the routed experts from storage on demand. The header shows **Storage** as the active backend. **New in v3.8.2:** cloud context can run at 10k+ tokens and native GPT-OSS tool calls are surfaced with their names and arguments. **NethHost v2.0.0** is the autonomous coding host for Windows: see [docs/NETH_HOST.md](docs/NETH_HOST.md).
 
 ## Build
 
@@ -17,6 +17,14 @@ Both IPA filenames include the app version. For Impactor choose `NethLocal-v<ver
 3. To attach a photo, download **Qwen vision projector** (676 MB) and use the photo button next to the message field. Photo inference needs more memory than text chat. Text and still images are supported.
 
 Use **Import GGUF** to add other decoder models with a llama.cpp-supported architecture and chat template. When an imported mixture-of-experts model is larger than the available memory, storage offloading engages automatically: the engine loads attention, shared experts and the other small tensors into memory and streams the routed experts from storage while replying, so a Q4 36B MoE (about 19 GB) runs on a base iPad. The header shows **Storage** as the backend while this is active, the context is sized to the remaining memory, and replies are slower than a fully resident model — keep the iPad plugged in and let it finish long prefills. [Qwen checkpoint and license](https://huggingface.co/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive)
+
+## Run MLX models
+
+1. Download an MLX conversion (for example from [mlx-community](https://huggingface.co/mlx-community)) to your computer — a folder with `config.json`, tokenizer files and `.safetensors` weights.
+2. Put the folder in iCloud Drive or the Files app, then choose **Models & context → Import MLX model folder**.
+3. Send a message. The header shows **MLX** as the backend and generation runs on the GPU through Metal.
+
+**Local engine** in Models & context switches between **Automatic** (the model's format picks the engine), **llama.cpp** and **MLX**. The MLX engine serves plain and effort text chats with the same composer, web search, history and reply formatting as the llama.cpp engine. Vision photos, prompt checkpoints, shared Windows compute and the Quattro tool agent need llama.cpp, so pick a GGUF model for those. MLX models load fully into memory: they suit iPads with enough free RAM, while oversized MoE GGUFs keep using storage offloading.
 
 ## Share Qwen with Windows
 

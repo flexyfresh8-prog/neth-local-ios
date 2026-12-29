@@ -43,12 +43,49 @@ enum ModelAsset: String, CaseIterable {
     static let modelCard = URL(string: "https://huggingface.co/\(repo)")!
 }
 
+enum ModelFormat: String, Equatable, Sendable {
+    case gguf
+    case mlx
+
+    var title: String {
+        switch self {
+        case .gguf: "llama.cpp"
+        case .mlx: "MLX"
+        }
+    }
+}
+
+// Which local inference engine serves plain text chats. Automatic follows the
+// model's format: GGUF files run on llama.cpp, MLX folders run on MLX.
+enum LocalEngineChoice: String, CaseIterable, Identifiable, Sendable {
+    case automatic, llama, mlx
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .automatic: "Automatic"
+        case .llama: "llama.cpp"
+        case .mlx: "MLX"
+        }
+    }
+
+    func allows(_ format: ModelFormat) -> Bool {
+        switch self {
+        case .automatic: true
+        case .llama: format == .gguf
+        case .mlx: format == .mlx
+        }
+    }
+}
+
 struct InstalledModel: Identifiable, Equatable, Sendable {
     var id: String { url.path }
     let title: String
     let url: URL
     let bytes: Int64
     let isPreset: Bool
+    let format: ModelFormat
 }
 
 private final class ModelTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
@@ -124,6 +161,7 @@ final class LocalModels: ObservableObject {
 
     private let root: URL
     private let imports: URL
+    private let mlxDirectories: URL
     private var transfer: ModelTransfer?
     private var downloadID: UUID?
 
@@ -132,9 +170,11 @@ final class LocalModels: ObservableObject {
     init() {
         root = URL.applicationSupportDirectory.appending(path: "Models", directoryHint: .isDirectory)
         imports = root.appending(path: "Imported", directoryHint: .isDirectory)
+        mlxDirectories = root.appending(path: "MLX", directoryHint: .isDirectory)
         selectedID = UserDefaults.standard.string(forKey: "selectedModel")
         do {
             try FileManager.default.createDirectory(at: imports, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: mlxDirectories, withIntermediateDirectories: true)
             var directory = root
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
@@ -143,11 +183,14 @@ final class LocalModels: ObservableObject {
             where file.pathExtension == "partial" {
                 try? FileManager.default.removeItem(at: file)
             }
+            for file in try FileManager.default.contentsOfDirectory(at: mlxDirectories, includingPropertiesForKeys: nil)
+            where file.pathExtension == "partial" {
+                try? FileManager.default.removeItem(at: file)
+            }
             refresh()
         } catch {
             problem = error.localizedDescription
         }
-    }
 
     func has(_ asset: ModelAsset) -> Bool {
         switch asset {
@@ -235,6 +278,52 @@ final class LocalModels: ObservableObject {
         }
     }
 
+    // Imports an MLX model folder: config.json, tokenizer and safetensors weights.
+    func importMLX(_ source: URL) {
+        guard !importing else { return }
+        let importedName = source.lastPathComponent
+        let destination = mlxDirectories.appending(path: importedName, directoryHint: .isDirectory)
+        importing = true
+        Task {
+            defer { importing = false }
+            do {
+                try await Task.detached(priority: .utility) {
+                    let access = source.startAccessingSecurityScopedResource()
+                    defer { if access { source.stopAccessingSecurityScopedResource() } }
+                    let contents = try FileManager.default.contentsOfDirectory(
+                        at: source, includingPropertiesForKeys: [.fileSizeKey])
+                    let weights = contents.filter { $0.pathExtension == "safetensors" }
+                    guard contents.contains(where: { $0.lastPathComponent == "config.json" }),
+                          let configuration = contents.first(where: { $0.lastPathComponent == "config.json" }),
+                          let data = try? Data(contentsOf: configuration),
+                          let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                          json["model_type"] is String || json["architectures"] != nil,
+                          !weights.isEmpty else {
+                        throw LocalError(message: "Choose a folder with config.json and safetensors weights.")
+                    }
+                    if FileManager.default.fileExists(atPath: destination.path) {
+                        throw LocalError(message: "A model with that name is already imported.")
+                    }
+                    if let free = try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+                       let capacity = free.volumeAvailableCapacityForImportantUsage {
+                        let bytes = weights.reduce(Int64(0)) {
+                            $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+                        }
+                        if capacity < bytes + 134_217_728 {
+                            throw LocalError(message: "Free at least \(Self.size(bytes + 134_217_728)) of iPad storage to import this model.")
+                        }
+                    }
+                    let temp = mlxDirectories.appending(path: "\(UUID().uuidString).partial", directoryHint: .isDirectory)
+                    defer { try? FileManager.default.removeItem(at: temp) }
+                    try FileManager.default.copyItem(at: source, to: temp)
+                    try FileManager.default.moveItem(at: temp, to: destination)
+                }.value
+                refresh()
+                selectedID = destination.path
+            } catch { problem = error.localizedDescription }
+        }
+    }
+
     func remove(_ url: URL) {
         do {
             try FileManager.default.removeItem(at: url)
@@ -245,14 +334,25 @@ final class LocalModels: ObservableObject {
     private func refresh() {
         let preset = root.appending(path: ModelAsset.qwen.filename)
         let imported = (try? FileManager.default.contentsOfDirectory(at: imports, includingPropertiesForKeys: [.fileSizeKey])) ?? []
-        installed = ([preset] + imported.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }))
+        let gguf = ([preset] + imported.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }))
             .filter { $0.pathExtension.lowercased() == "gguf" }
-            .compactMap { url in
+            .compactMap { url -> InstalledModel? in
                 guard let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, bytes > 0 else { return nil }
                 let isPreset = url == preset
                 return InstalledModel(title: isPreset ? ModelAsset.qwen.title : url.deletingPathExtension().lastPathComponent,
-                                      url: url, bytes: Int64(bytes), isPreset: isPreset)
+                                      url: url, bytes: Int64(bytes), isPreset: isPreset, format: .gguf)
             }
+        let mlxRoots = (try? FileManager.default.contentsOfDirectory(
+            at: mlxDirectories, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey])) ?? []
+        let mlx = mlxRoots
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .compactMap { directory -> InstalledModel? in
+                guard let summary = MlxLocalEngine.summary(of: directory) else { return nil }
+                return InstalledModel(title: summary.name, url: directory,
+                                      bytes: summary.parameterBytes, isPreset: false, format: .mlx)
+            }
+        installed = gguf + mlx
         let vision = root.appending(path: ModelAsset.vision.filename)
         let bytes = (try? vision.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
         projector = Int64(bytes) == ModelAsset.vision.bytes ? vision : nil
