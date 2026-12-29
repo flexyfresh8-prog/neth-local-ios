@@ -238,7 +238,7 @@ final class LocalEngine: @unchecked Sendable {
         for metal in routes {
             var error = [CChar](repeating: 0, count: 512)
             let errorLength = error.count
-            let backend = shared != nil ? (metal ? "Metal + Windows" : "CPU + Windows") : (metal ? "Metal" : "CPU")
+            var backend = shared != nil ? (metal ? "Metal + Windows" : "CPU + Windows") : (metal ? "Metal" : "CPU")
             let link = shared.map { WindowsLink(device: $0.device, stop: stop) }
             if let link {
                 continuation.yield(.loading("Windows link"))
@@ -284,6 +284,9 @@ final class LocalEngine: @unchecked Sendable {
                 }
             }
             let cache = nl_context_cache(runtime) == 1 ? "Q4" : nl_context_cache(runtime) == 2 ? "Q8" : "F16"
+            var storage = NLStorage()
+            nl_storage(runtime, &storage)
+            if storage.active { backend = "Storage" }
             let profile = RuntimeProfile(backend: backend, context: context, cache: cache)
             continuation.yield(.ready(profile))
             let reuse = shared == nil && settings.model.isPreset && !vision && settings.promptCache != .rebuild

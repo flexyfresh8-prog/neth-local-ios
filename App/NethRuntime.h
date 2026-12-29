@@ -48,6 +48,12 @@ typedef struct {
     size_t prefill_headroom;
 } NLPromptStats;
 
+typedef struct {
+    bool active;
+    size_t hot_bytes;
+    size_t cold_bytes;
+} NLStorage;
+
 size_t nl_available_memory(void);
 NLCancel *nl_cancel_create(void);
 void nl_cancel_request(NLCancel *cancel);
@@ -61,6 +67,7 @@ NLRuntime *nl_open_shared(const char *model_path, int32_t context, bool metal, i
 void nl_close(NLRuntime *runtime);
 int32_t nl_context_window(const NLRuntime *runtime);
 int32_t nl_context_cache(const NLRuntime *runtime);
+void nl_storage(const NLRuntime *runtime, NLStorage *storage);
 void nl_forget_prompt(NLRuntime *runtime);
 size_t nl_save_prompt(NLRuntime *runtime, const char *path, const char *temporary_path, size_t byte_limit);
 

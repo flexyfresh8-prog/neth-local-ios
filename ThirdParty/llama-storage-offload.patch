@@ -1,0 +1,177 @@
+diff --git a/include/llama.h b/include/llama.h
+index 57c3019..813a718 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -368,6 +368,7 @@ extern "C" {
+         bool no_host;         // bypass host buffer allowing extra buffers to be used
+         bool no_alloc;        // only load metadata and simulate memory allocations
+         bool load_mtp;        // whether to load MTP layers
++        bool neth_storage_offload; // Neth Local: routed experts read from storage on demand
+     };
+ 
+     struct llama_sampler_seq_config {
+@@ -662,6 +663,10 @@ extern "C" {
+     // Returns the total number of parameters in the model
+     LLAMA_API uint64_t llama_model_n_params(const struct llama_model * model);
+ 
++    // Neth Local: total bytes of routed-expert tensors that read from storage
++    // on demand. Zero when storage offload is not enabled for this model.
++    LLAMA_API size_t llama_model_neth_storage_bytes(const struct llama_model * model);
++
+     // Returns true if the model contains an encoder that requires llama_encode() call
+     LLAMA_API bool llama_model_has_encoder(const struct llama_model * model);
+ 
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 808fb44..9ba3fb4 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1180,14 +1180,14 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
+     return ggml_backend_dev_buffer_type(cpu_dev);
+ }
+ 
+-bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
++bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w, bool force) {
+     if (mode == LLAMA_LAZY_MODE_OFF) {
+         return false;
+     }
+ 
+     // do not lazy-read small tensors, it has significant overhead and is not worth it
+     constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
+-    if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
++    if (!force && mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
+         return false;
+     }
+ 
+@@ -1208,6 +1208,23 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
+     return true;
+ }
+ 
++// Neth Local: fused routed-expert tensors of mixture-of-experts models.
++// Shared experts and everything else stay prefetched and resident.
++static bool neth_is_routed_expert(llm_tensor tensor) {
++    switch (tensor) {
++        case LLM_TENSOR_FFN_DOWN_EXPS:
++        case LLM_TENSOR_FFN_GATE_EXPS:
++        case LLM_TENSOR_FFN_UP_EXPS:
++        case LLM_TENSOR_FFN_GATE_UP_EXPS:
++        case LLM_TENSOR_FFN_DOWN_CHEXPS:
++        case LLM_TENSOR_FFN_GATE_CHEXPS:
++        case LLM_TENSOR_FFN_UP_CHEXPS:
++            return true;
++        default:
++            return false;
++    }
++}
++
+ struct ggml_tensor * llama_model_loader::create_tensor(
+         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
+         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+@@ -1437,6 +1454,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+     if (flags & TENSOR_READ_LAZY) {
+         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
+         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
++    } else if (neth_moe_storage && neth_is_routed_expert(tn.tensor)) {
++        // Neth Local: the routed experts stay mapped on storage and page in on
++        // demand; the rest of the model is prefetched and resident as usual
++        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()), true);
+     }
+ 
+     ggml_tensor t_meta = *cur;
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index ed59079..d2b7fcc 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -82,6 +82,11 @@ struct llama_model_loader {
+     bool no_alloc;
+     bool load_mtp;
+ 
++    // Neth Local: mark fused routed-expert tensors lazy, so an MoE model keeps
++    // its hot set (attention, shared experts, norms, embeddings) resident and
++    // reads the routed experts from storage on demand
++    bool neth_moe_storage = false;
++
+     // handle TENSOR_READ_LAZY
+     // use case: keep PLE / engrams embd tensors on disk, read them on demand
+     struct lazy_read {
+@@ -90,12 +95,22 @@ struct llama_model_loader {
+ 
+         // decide whether this tensor is read lazily
+         // pass w to also record it, or nullptr to only ask
+-        bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
++        bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w, bool force = false);
+ 
+         bool any() const {
+             return !ranges.empty();
+         }
+ 
++        size_t bytes() const {
++            size_t total = 0;
++            for (const auto & file : ranges) {
++                for (const auto & range : file.second) {
++                    total += range.second - range.first;
++                }
++            }
++            return total;
++        }
++
+         bool has(const ggml_tensor * t) const {
+             return tensors.count(ggml_get_name(t)) > 0;
+         }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 32f9b4a..cb590a5 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3603,6 +3603,7 @@ llama_model_params llama_model_default_params() {
+         /*.no_host                     =*/ false,
+         /*.no_alloc                    =*/ false,
+         /*.load_mtp                    =*/ false,
++        /*.neth_storage_offload        =*/ false,
+     };
+ 
+     return result;
+@@ -4025,6 +4026,10 @@ uint64_t llama_model_n_params(const llama_model * model) {
+     return model->n_elements();
+ }
+ 
++size_t llama_model_neth_storage_bytes(const llama_model * model) {
++    return model ? model->neth_storage_bytes : 0;
++}
++
+ bool llama_model_has_encoder(const llama_model * model) {
+     switch (model->arch) {
+         case LLM_ARCH_T5:
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 2d628a6..4225b3a 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1004,6 +1004,9 @@ struct llama_model {
+     int64_t t_load_us  = 0;
+     int64_t t_start_us = 0;
+ 
++    // Neth Local: routed-expert bytes that read from storage on demand
++    size_t neth_storage_bytes = 0;
++
+     explicit llama_model(const llama_model_params & params);
+     virtual ~llama_model();
+ 
+diff --git a/src/llama.cpp b/src/llama.cpp
+index cee6a7d..e09ec80 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -320,6 +320,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
+ 
+         ml.lazy.mode = params.lazy_mode;
++        ml.neth_moe_storage = params.neth_storage_offload;
+ 
+         ml.print_info();
+         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));
+@@ -369,6 +370,8 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+             return {-2, nullptr};
+         }
+ 
++        model->neth_storage_bytes = ml.lazy.bytes();
++
+         return {0, model_ptr.release()};
+     } catch (const std::exception & err) {
+         LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());

@@ -16,6 +16,8 @@
 #include <os/proc.h>
 #endif
 
+#include <sys/stat.h>
+
 #if __has_include(<llama/llama.h>)
 #include <llama/llama.h>
 #include <llama/mtmd.h>
@@ -45,6 +47,8 @@ struct NLRuntime {
     bool metal = false;
     int32_t windows_layers = 0;
     int32_t cache = 3;
+    size_t model_bytes = 0;
+    size_t storage_bytes = 0;
     NLWarmPrompt warm;
 
     ~NLRuntime() {
@@ -92,10 +96,24 @@ static NLRuntime *open_runtime(const char *model_path, int32_t context, bool met
     });
     if (stopped(cancel)) return nullptr;
 
+    const auto available = nl_available_memory();
+    struct stat info {};
+    const size_t file_bytes = ::stat(model_path, &info) == 0 && info.st_size > 0
+                              ? static_cast<size_t>(info.st_size) : 0;
+    // Storage offload: when the weights do not fit in RAM next to the KV cache
+    // and the working set, a mixture-of-experts model keeps its routed experts
+    // mapped on storage and reads them on demand. Attention, shared experts and
+    // every other tensor stay prefetched and resident.
+    constexpr size_t resident_reserve = 512ull * 1024 * 1024;
+    const bool offload = windows_layers == 0 && file_bytes > 0 && available > 0
+                         && file_bytes > available - resident_reserve;
+    const bool metal_route = metal && !offload;
+
     auto runtime = std::make_unique<NLRuntime>();
     auto model_params = llama_model_default_params();
-    model_params.n_gpu_layers = metal ? 999 : 0;
+    model_params.n_gpu_layers = metal_route ? 999 : 0;
     model_params.neth_partition = -windows_layers;
+    model_params.neth_storage_offload = offload;
     model_params.load_mode = LLAMA_LOAD_MODE_MMAP;
     model_params.progress_callback = loading;
     model_params.progress_callback_user_data = cancel;
@@ -113,8 +131,10 @@ static NLRuntime *open_runtime(const char *model_path, int32_t context, bool met
     char arch[32] = {};
     llama_model_meta_val_str(runtime->model, "general.architecture", arch, sizeof(arch));
     runtime->qwen = std::strcmp(arch, "qwen35") == 0 || std::strcmp(arch, "qwen35moe") == 0;
-    runtime->metal = metal;
+    runtime->metal = metal_route;
     runtime->windows_layers = windows_layers;
+    runtime->model_bytes = file_bytes;
+    runtime->storage_bytes = llama_model_neth_storage_bytes(runtime->model);
     if (windows_layers && (std::strcmp(arch, "qwen35") != 0 ||
         llama_model_n_layer(runtime->model) != neth::layers || llama_model_n_embd(runtime->model) != neth::width)) {
         report(error, error_size, "Shared compute needs the bundled Qwen3.5 4B model.");
@@ -126,9 +146,8 @@ static NLRuntime *open_runtime(const char *model_path, int32_t context, bool met
     params.n_outputs_max = 1;
     params.n_threads = threads();
     params.n_threads_batch = threads();
-    params.offload_kqv = metal;
-    params.op_offload = metal;
-    const auto available = nl_available_memory();
+    params.offload_kqv = metal_route;
+    params.op_offload = metal_route;
     constexpr size_t working_reserve = 268435456;
     // The Qwen3.5 4B checkpoint uses 32 KiB/token in F16 across its attention layers.
     const auto is_qwen_4b = runtime->qwen && llama_model_n_params(runtime->model) < 5'000'000'000ULL;
@@ -196,6 +215,19 @@ NLRuntime *nl_open_shared(const char *model_path, int32_t context, bool metal, i
 void nl_close(NLRuntime *runtime) { delete runtime; }
 int32_t nl_context_window(const NLRuntime *runtime) { return llama_n_ctx_seq(runtime->context); }
 int32_t nl_context_cache(const NLRuntime *runtime) { return runtime->cache; }
+
+void nl_storage(const NLRuntime *runtime, NLStorage *storage) {
+    if (!storage) return;
+    if (!runtime) {
+        *storage = {};
+        return;
+    }
+    const size_t cold = runtime->storage_bytes;
+    const size_t total = runtime->model_bytes;
+    storage->active = cold > 0 && cold < total;
+    storage->hot_bytes = cold > 0 && total > cold ? total - cold : total;
+    storage->cold_bytes = cold;
+}
 
 void nl_forget_prompt(NLRuntime *runtime) {
     runtime->warm = {};

@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 COMMIT = "8af68d486a9473820d24d00af8f33334ca80124d"
 ARCHIVE_HASH = "ee8cc472474089e2f97aa400ed913b24a10ac27802b9375f360d94e9618705ff"
 BUILD = ROOT / ".build"
-PATCH = ROOT / "ThirdParty" / "llama-qwen-split.patch"
+PATCHES = [ROOT / "ThirdParty" / "llama-qwen-split.patch",
+           ROOT / "ThirdParty" / "llama-storage-offload.patch"]
 ARCHIVE = BUILD / f"llama-{COMMIT}.tar.gz"
 SOURCE = BUILD / f"llama.cpp-{COMMIT}"
 STAMP = SOURCE / ".neth-patch"
@@ -23,7 +24,7 @@ def digest(path):
 
 
 def prepare():
-    version = digest(PATCH)
+    version = sha256(b"".join(patch.read_bytes() for patch in PATCHES)).hexdigest()
     if STAMP.is_file() and STAMP.read_text() == version:
         return SOURCE
     BUILD.mkdir(exist_ok=True)
@@ -40,9 +41,10 @@ def prepare():
     with tarfile.open(ARCHIVE, "r:gz") as archive:
         archive.extractall(BUILD, filter="data")
     subprocess.run(["git", "init", "-q", str(SOURCE)], check=True)
-    patch = PATCH.read_bytes().replace(b"\r\n", b"\n")
-    subprocess.run(["git", "-C", str(SOURCE), "-c", "core.autocrlf=false",
-                    "apply", "--unidiff-zero", "--whitespace=error", "-"], input=patch, check=True)
+    for path in PATCHES:
+        patch = path.read_bytes().replace(b"\r\n", b"\n")
+        subprocess.run(["git", "-C", str(SOURCE), "-c", "core.autocrlf=false",
+                        "apply", "--unidiff-zero", "--whitespace=error", "-"], input=patch, check=True)
     STAMP.write_text(version)
     return SOURCE
 

@@ -1,10 +1,10 @@
 # Dependency manifest
 
-## iPad app (Neth Local 3.8.2)
+## iPad app (Neth Local 3.9.0)
 
 | Component | Version / pin | Source |
 | --- | --- | --- |
-| llama.cpp (iOS device framework) | pinned by `scripts/prepare-engine.py` | built from source in `scripts/build-ipa.sh` |
+| llama.cpp (iOS device framework) | pinned by `scripts/prepare-engine.py` (upstream commit + `llama-qwen-split.patch` + `llama-storage-offload.patch`) | built from source in `scripts/build-ipa.sh` |
 | HauhauCS Qwen3.5 4B Uncensored Q4_K_M | pinned revision, SHA-256 checked | Hugging Face |
 | Qwen vision projector (optional) | pinned revision, SHA-256 checked | Hugging Face |
 | SQLite (system) | iOS system library | — |
