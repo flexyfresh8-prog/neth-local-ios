@@ -24,25 +24,29 @@ cd "$root"
 products="$package/.build/out"
 
 # Diagnostics: show what the swift-sdk build actually produced and where.
-echo "swiftmodule layout:"
-find "$products" -name '*.swiftmodule*' | head -40 | sed 's/^/  /'
-sample="$(find "$products" -path '*NethMLX.build*' -name '*.o' | head -1)"
+echo "swift sdk list:"
+swift sdk list 2>/dev/null | sed 's/^/  /' || true
+echo "configuration directories:"
+find "$products" -type d -name 'Release*' | sort -u | sed 's/^/  /' || true
+sample="$(find "$products" -path '*NethMLX-t.build*' -name '*.o' -print 2>/dev/null | head -1 || true)"
 if [ -n "$sample" ]; then
     echo "platform of $sample:"
     xcrun vtool -show-build "$sample" 2>/dev/null | grep -E "platform|sdk" | sed 's/^/  /' || true
 fi
+echo "swiftmodules:"
+find "$products" -name '*.swiftmodule' | sort | sed 's/^/  /' || true
 
-# Harvest the compiled objects of every package target into one static
-# archive. The swift-sdk build may produce per-target archives or plain
-# object folders; take both, and never the mlx-check executable's objects.
+# Harvest the compiled iPhoneOS objects of every package target into one
+# static archive. The build tree also carries host-platform objects for
+# build planning, so only the Release-iphoneos paths belong in the app.
 objects=()
 while IFS= read -r -d '' object; do
     case "$object" in */mlx-check.build/*) continue ;; esac
     objects+=("$object")
-done < <(find "$products" \( -name '*.a' -o -name '*.o' \) -print0 | sort -z)
+done < <(find "$products" -path '*Release-iphoneos*' \( -name '*.a' -o -name '*.o' \) -print0 | sort -z)
 if [ "${#objects[@]}" -eq 0 ]; then
-    echo "No compiled objects were produced by the MLX build." >&2
-    find "$products" -maxdepth 4 -type d | head -20 >&2
+    echo "No iPhoneOS objects were produced by the MLX build." >&2
+    find "$products" -maxdepth 4 -type d | sort | head -30 >&2
     exit 1
 fi
 xcrun libtool -static -o "$output/libNethMLXAll.a" "${objects[@]}"
@@ -50,8 +54,8 @@ echo "merged ${#objects[@]} compiled objects: $(du -h "$output/libNethMLXAll.a" 
 
 # Collect one copy of every Swift module the app needs to import. SwiftPM
 # writes each module as a directory (or a single file in older layouts) and
-# can also leave host-platform variants in the tree, so the iPhoneOS copies
-# are written last and win any name collision.
+# also leaves host-platform modules in the tree, so only the iPhoneOS copies
+# are used.
 copy_module() {
     name="$(basename "$1" .swiftmodule)"
     destination="$output/Modules/$name.swiftmodule"
@@ -64,12 +68,8 @@ copy_module() {
     fi
 }
 while IFS= read -r -d '' module; do
-    case "$module" in *iphoneos*) continue ;; esac
     copy_module "$module"
-done < <(find "$products" -name '*.swiftmodule' -print0 2>/dev/null | sort -z || true)
-while IFS= read -r -d '' module; do
-    copy_module "$module"
-done < <(find "$products" -path '*iphoneos*' -name '*.swiftmodule' -print0 2>/dev/null | sort -z || true)
+done < <(find "$products" -path '*Release-iphoneos*' -name '*.swiftmodule' -print0 2>/dev/null | sort -z || true)
 for required in NethMLX MLX MLXLLM MLXLMCommon Tokenizers; do
     if [ ! -d "$output/Modules/$required.swiftmodule" ]; then
         echo "The MLX build did not produce the $required module." >&2
