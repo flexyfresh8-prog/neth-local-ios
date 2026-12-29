@@ -12,7 +12,7 @@ package="$(python3 scripts/prepare-mlx.py)"
 output="$work/mlx-ios"
 sdk="arm64-apple-ios"
 
-rm -rf "$output" "$package/.build/$sdk"
+rm -rf "$output" "$package/.build"
 mkdir -p "$output/Modules" "$output/Frameworks"
 
 cd "$package"
