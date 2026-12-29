@@ -23,6 +23,15 @@ cd "$root"
 # every target's objects and modules under Intermediates.noindex.
 products="$package/.build/out"
 
+# Diagnostics: show what the swift-sdk build actually produced and where.
+echo "swiftmodule layout:"
+find "$products" -name '*.swiftmodule*' | head -40 | sed 's/^/  /'
+sample="$(find "$products" -path '*NethMLX.build*' -name '*.o' | head -1)"
+if [ -n "$sample" ]; then
+    echo "platform of $sample:"
+    xcrun vtool -show-build "$sample" 2>/dev/null | grep -E "platform|sdk" | sed 's/^/  /' || true
+fi
+
 # Harvest the compiled objects of every package target into one static
 # archive. The swift-sdk build may produce per-target archives or plain
 # object folders; take both, and never the mlx-check executable's objects.
@@ -40,18 +49,27 @@ xcrun libtool -static -o "$output/libNethMLXAll.a" "${objects[@]}"
 echo "merged ${#objects[@]} compiled objects: $(du -h "$output/libNethMLXAll.a" | cut -f1)"
 
 # Collect one copy of every Swift module the app needs to import. SwiftPM
-# writes each module as a directory (or a single file in older layouts).
-while IFS= read -r -d '' module; do
-    name="$(basename "$module" .swiftmodule)"
+# writes each module as a directory (or a single file in older layouts) and
+# can also leave host-platform variants in the tree, so the iPhoneOS copies
+# are written last and win any name collision.
+copy_module() {
+    name="$(basename "$1" .swiftmodule)"
     destination="$output/Modules/$name.swiftmodule"
     rm -rf "$destination"
-    if [ -d "$module" ]; then
-        cp -R "$module" "$destination"
+    if [ -d "$1" ]; then
+        cp -R "$1" "$destination"
     else
         mkdir -p "$destination"
-        cp "$module" "$destination/"
+        cp "$1" "$destination/"
     fi
-done < <(find "$products" -name '*.swiftmodule' -print0 2>/dev/null || true)
+}
+while IFS= read -r -d '' module; do
+    case "$module" in *iphoneos*) continue ;; esac
+    copy_module "$module"
+done < <(find "$products" -name '*.swiftmodule' -print0 2>/dev/null | sort -z || true)
+while IFS= read -r -d '' module; do
+    copy_module "$module"
+done < <(find "$products" -path '*iphoneos*' -name '*.swiftmodule' -print0 2>/dev/null | sort -z || true)
 for required in NethMLX MLX MLXLLM MLXLMCommon Tokenizers; do
     if [ ! -d "$output/Modules/$required.swiftmodule" ]; then
         echo "The MLX build did not produce the $required module." >&2
