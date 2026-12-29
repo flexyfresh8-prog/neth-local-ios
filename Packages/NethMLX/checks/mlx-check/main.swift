@@ -44,17 +44,19 @@ do {
     print("loaded: \(loaded.architecture)")
 
     var text = ""
+    var thought = ""
     var finished: (Int, Int, Double)?
     let stream = engine.stream(
         history: [MlxMessage(role: .user, text: prompt)], instructions: nil,
-        options: MlxGenerationOptions(context: 2048, limit: 64, temperature: 0.6, topP: 0.8, topK: 20))
+        options: MlxGenerationOptions(context: 2048, limit: 96, temperature: 0.6, topP: 0.8, topK: 20))
     for try await event in stream {
         switch event {
         case .text(let chunk):
             text += chunk
             FileHandle.standardError.write(chunk.data(using: .utf8)!)
-        case .reasoning(let thought):
-            FileHandle.standardError.write(thought.data(using: .utf8)!)
+        case .reasoning(let piece):
+            thought += piece
+            FileHandle.standardError.write(piece.data(using: .utf8)!)
         case .progress(let tokens, let seconds):
             print("progress: \(tokens) tokens in \(String(format: "%.2f", seconds))s")
         case .finished(let promptTokens, let outputTokens, let tokensPerSecond, _):
@@ -67,10 +69,12 @@ do {
     guard let (promptTokens, outputTokens, speed) = finished, outputTokens > 0 else {
         throw MlxError.unsupportedModel("the model generated no tokens")
     }
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard trimmed.count >= 2 else {
+    // A thinking model can spend its whole budget reasoning before answering.
+    let output = (text + thought).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard output.count >= 2 else {
         throw MlxError.unsupportedModel("the model generated no text")
     }
+    let trimmed = text.isEmpty ? thought : text
     print()
     print("mlx check passed: \(promptTokens) prompt tokens, \(outputTokens) generated, \(String(format: "%.2f", speed)) tok/s")
     print("reply: \(trimmed.prefix(160))")
