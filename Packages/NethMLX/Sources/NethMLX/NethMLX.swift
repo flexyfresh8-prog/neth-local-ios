@@ -9,6 +9,7 @@ import Foundation
 import MLX
 import MLXLLM
 import MLXLMCommon
+import os
 import Tokenizers
 
 public enum MlxEvent: Sendable {
@@ -63,7 +64,7 @@ public enum MlxError: LocalizedError {
     case unsupportedModel(String)
     case tokenizer(String)
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case .noModel: "Load an MLX model before generating."
         case .emptyHistory: "The conversation has no user message."
@@ -126,10 +127,12 @@ public struct NethTokenizerLoader: TokenizerLoader, Sendable {
 }
 
 public final class MlxEngine: @unchecked Sendable {
-    private var container: ModelContainer?
-    private var summary: MlxModelSummary?
-    private var modelDirectory: URL?
-    private let lock = NSLock()
+    private struct State {
+        var container: ModelContainer?
+        var summary: MlxModelSummary?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     public init() {}
 
@@ -178,9 +181,7 @@ public final class MlxEngine: @unchecked Sendable {
     }
 
     public func loadedSummary() -> MlxModelSummary? {
-        lock.lock()
-        defer { lock.unlock() }
-        return summary
+        state.withLock { $0.summary }
     }
 
     public func load(directory: URL) async throws -> MlxModelSummary {
@@ -197,11 +198,10 @@ public final class MlxEngine: @unchecked Sendable {
         } catch let error as ModelFactoryError {
             throw MlxError.unsupportedModel(error.localizedDescription)
         }
-        lock.lock()
-        container = loaded
-        summary = resolved
-        modelDirectory = directory
-        lock.unlock()
+        state.withLock {
+            $0.container = loaded
+            $0.summary = resolved
+        }
         return resolved
     }
 
@@ -210,9 +210,7 @@ public final class MlxEngine: @unchecked Sendable {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    lock.lock()
-                    let container = self.container
-                    lock.unlock()
+                    let container = self.state.withLock { $0.container }
                     guard let container else { throw MlxError.noModel }
                     guard let last = history.last, last.role == .user else {
                         throw MlxError.emptyHistory
@@ -272,11 +270,10 @@ public final class MlxEngine: @unchecked Sendable {
     }
 
     public func unload() {
-        lock.lock()
-        container = nil
-        summary = nil
-        modelDirectory = nil
-        lock.unlock()
+        state.withLock {
+            $0.container = nil
+            $0.summary = nil
+        }
     }
 }
 
