@@ -97,10 +97,11 @@ for required in NethMLX MLX MLXLLM MLXLMCommon Tokenizers; do
 done
 
 # The Swift interfaces of the archive re-export clang modules from the
-# package dependency graph (_NumericsShims, _Atomics, BoringSSL and friends).
-# Expose every top-level clang module declared in the resolved package
-# checkouts behind one extern module map, so the app compiler finds them all
-# with a single include path.
+# package dependency graph (_NumericsShims, yyjson, BoringSSL and friends).
+# Some of those module maps only exist as files generated into the build
+# tree, so collect every top-level clang module declared anywhere under the
+# derived data behind one extern module map; the app compiler then finds
+# them all with a single include path.
 headers="$output/Headers"
 mkdir -p "$headers"
 shims_map="$headers/module.modulemap"
@@ -114,14 +115,15 @@ seen=":"
             seen="$seen$name:"
             printf 'extern module %s "%s"\n' "$name" "$map"
         done
-    done < <(find "$derived/SourcePackages/checkouts" "$package/.build/checkouts" \
-        -name 'module.modulemap' -print0 2>/dev/null | sort -zu)
+    done < <(find "$derived" -name '*.modulemap' -print0 2>/dev/null | sort -zu)
 } > "$shims_map"
-echo "clang modules: $(grep -c 'extern module' "$shims_map" || true)"
-if ! grep -q '_NumericsShims' "$shims_map"; then
-    echo "The _NumericsShims module map was not found in the package checkouts." >&2
-    exit 1
-fi
+echo "clang modules: $(sed -n 's/^extern module \([A-Za-z0-9_]*\).*/\1/p' "$shims_map" | tr '\n' ' ')"
+for required_shim in _NumericsShims yyjson; do
+    if ! grep -q "extern module $required_shim " "$shims_map"; then
+        echo "The $required_shim module map was not found in the MLX build tree." >&2
+        exit 1
+    fi
+done
 
 # Embed the prebuilt Cmlx framework (C++ core and Metal kernels); the MLX
 # Swift layer and the vendored libraries are in the static archive.
