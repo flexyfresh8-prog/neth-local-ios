@@ -29,14 +29,14 @@ final class MlxLocalEngine: @unchecked Sendable {
                         return
                     }
                     let model = settings.model
-                    if loadedURL != model.url {
-                        runtime.unload()
+                    if self.loadedURL != model.url {
+                        self.runtime.unload()
                         continuation.yield(.loading("MLX"))
-                        let summary = try await runtime.load(directory: model.url)
-                        loadedURL = model.url
-                        continuation.yield(.ready(profile(summary: summary, settings: settings)))
-                    } else if let summary = runtime.loadedSummary() {
-                        continuation.yield(.ready(profile(summary: summary, settings: settings)))
+                        let summary = try await self.runtime.load(directory: model.url)
+                        self.loadedURL = model.url
+                        continuation.yield(.ready(self.profile(summary: summary, settings: settings)))
+                    } else if let summary = self.runtime.loadedSummary() {
+                        continuation.yield(.ready(self.profile(summary: summary, settings: settings)))
                     }
 
                     let reference = LocalEngine.referenceText(context: settings.context,
@@ -49,7 +49,7 @@ final class MlxLocalEngine: @unchecked Sendable {
                                    text: message.role == .assistant ? ReplyContinuation.visible(message.text) : message.text)
                     }
                     let thinking = settings.thinking && request.reasoning > 0 && request.prefix.isEmpty
-                    let stream = runtime.stream(
+                    let stream = self.runtime.stream(
                         history: history, instructions: reference.isEmpty ? nil : reference,
                         options: MlxGenerationOptions(
                             context: settings.context, limit: request.limit,

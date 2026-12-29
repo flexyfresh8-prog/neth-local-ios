@@ -305,7 +305,7 @@ final class LocalModels: ObservableObject {
                     if FileManager.default.fileExists(atPath: destination.path) {
                         throw LocalError(message: "A model with that name is already imported.")
                     }
-                    if let free = try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+                    if let free = try? self.root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
                        let capacity = free.volumeAvailableCapacityForImportantUsage {
                         let bytes = weights.reduce(Int64(0)) {
                             $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
@@ -314,7 +314,7 @@ final class LocalModels: ObservableObject {
                             throw LocalError(message: "Free at least \(Self.size(bytes + 134_217_728)) of iPad storage to import this model.")
                         }
                     }
-                    let temp = mlxDirectories.appending(path: "\(UUID().uuidString).partial", directoryHint: .isDirectory)
+                    let temp = self.mlxDirectories.appending(path: "\(UUID().uuidString).partial", directoryHint: .isDirectory)
                     defer { try? FileManager.default.removeItem(at: temp) }
                     try FileManager.default.copyItem(at: source, to: temp)
                     try FileManager.default.moveItem(at: temp, to: destination)
