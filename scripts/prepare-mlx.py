@@ -8,6 +8,7 @@ frameworks and compiles the vendored libraries through scripts/build-mlx.sh.
 
 from hashlib import sha256
 from pathlib import Path
+import os
 import shutil
 import tarfile
 import zipfile
@@ -127,6 +128,16 @@ def prepare_frameworks() -> None:
                     continue
                 output = target / relative
                 output.parent.mkdir(parents=True, exist_ok=True)
+                mode = info.external_attr >> 16
+                if mode & 0xF000 == 0xA000:
+                    # frameworks link their top-level files into Versions/;
+                    # python's zipfile would otherwise write the link target
+                    # as file content and break the framework layout
+                    link = bundle.read(info).decode()
+                    if output.is_symlink() or output.exists():
+                        output.unlink()
+                    os.symlink(link, output)
+                    continue
                 with bundle.open(info) as source, output.open("wb") as sink:
                     shutil.copyfileobj(source, sink)
     stamp.write_text(LM_COMMIT)
