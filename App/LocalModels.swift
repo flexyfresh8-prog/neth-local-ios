@@ -191,6 +191,7 @@ final class LocalModels: ObservableObject {
         } catch {
             problem = error.localizedDescription
         }
+    }
 
     func has(_ asset: ModelAsset) -> Bool {
         switch asset {
