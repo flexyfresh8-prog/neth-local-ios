@@ -31,6 +31,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("destination", type=Path)
     args = parser.parse_args()
+    args.destination.parent.mkdir(parents=True, exist_ok=True)
 
     rng = np.random.default_rng(20261229)
     writer = gguf.GGUFWriter(str(args.destination), "qwen3moe")
