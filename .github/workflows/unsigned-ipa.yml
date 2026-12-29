@@ -26,10 +26,11 @@ jobs:
           "$RUNNER_TEMP/check-chat"
       - name: Check the MLX engine on Apple Silicon
         run: |
-          python3 -m pip install --quiet huggingface_hub
-          python3 scripts/prepare-mlx.py
+          python3 -m venv "$RUNNER_TEMP/mlxvenv"
+          "$RUNNER_TEMP/mlxvenv/bin/pip" install --quiet huggingface_hub
+          "$RUNNER_TEMP/mlxvenv/bin/python" scripts/prepare-mlx.py
           model="$RUNNER_TEMP/mlx-check-model"
-          python3 scripts/fetch-mlx-check-model.py "$model"
+          "$RUNNER_TEMP/mlxvenv/bin/python" scripts/fetch-mlx-check-model.py "$model"
           (cd Packages/NethMLX && swift build -c release --product mlx-check)
           Packages/NethMLX/.build/release/mlx-check "$model"
       - name: Build and verify iPad packages
