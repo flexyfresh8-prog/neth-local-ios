@@ -53,17 +53,16 @@ while IFS= read -r -d '' module; do
     rm -rf "$output/Modules/$name.swiftmodule"
     cp -R "$module" "$output/Modules/$name.swiftmodule"
 done < <(find "$derived/Build" -name '*.swiftmodule' -type d -print0)
-for required in NethMLX MLXLLM MLXLMCommon Tokenizers; do
+for required in NethMLX MLX MLXLLM MLXLMCommon Tokenizers; do
     if [ ! -d "$output/Modules/$required.swiftmodule" ]; then
         echo "The MLX build did not produce the $required module." >&2
         exit 1
     fi
 done
 
-# Embed the prebuilt MLX frameworks' iOS slices.
-for framework in Cmlx MLX MLXNN MLXOptimizers; do
-    ditto "$package/Vendor/$framework.xcframework/ios-arm64/$framework.framework" \
-        "$output/Frameworks/$framework.framework"
-done
+# Embed the prebuilt Cmlx framework (C++ core and Metal kernels); the MLX
+# Swift layer and the vendored libraries are in the static archive.
+ditto "$package/Vendor/Cmlx.xcframework/ios-arm64/Cmlx.framework" \
+    "$output/Frameworks/Cmlx.framework"
 
 echo "MLX engine ready: $output"

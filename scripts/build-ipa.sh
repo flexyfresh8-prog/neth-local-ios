@@ -25,9 +25,7 @@ rm -rf "$work/package"
 mkdir -p "$app/Frameworks"
 test -f "$framework/llama"
 ditto "$framework" "$app/Frameworks/llama.framework"
-for name in Cmlx MLX MLXNN MLXOptimizers; do
-    ditto "$mlx/Frameworks/$name.framework" "$app/Frameworks/$name.framework"
-done
+ditto "$mlx/Frameworks/Cmlx.framework" "$app/Frameworks/Cmlx.framework"
 cp App/Info.plist "$app/Info.plist"
 cp NethLocal.entitlements "$app/NethLocal.entitlements"
 cp NethLocal.entitlements "$output/NethLocal.entitlements"
@@ -44,8 +42,7 @@ xcrun --sdk iphoneos clang++ -target "$target" -isysroot "$sdk" -std=c++17 -O2 \
 xcrun --sdk iphoneos swiftc -target "$target" -sdk "$sdk" -swift-version 5 -O \
     -parse-as-library -module-name NethLocal -import-objc-header App/NethRuntime.h \
     -F "$app/Frameworks" -framework llama \
-    -framework Cmlx -framework MLX -framework MLXNN -framework MLXOptimizers \
-    -I "$mlx/Modules" "$mlx/libNethMLXAll.a" \
+    -framework Cmlx -I "$mlx/Modules" "$mlx/libNethMLXAll.a" \
     -lc++ -lsqlite3 \
     -Xlinker -rpath -Xlinker '@executable_path/Frameworks' \
     App/*.swift "$work/NethRuntime.o" -o "$app/NethLocal"
@@ -67,8 +64,7 @@ with open(sys.argv[1], "wb") as f:
 PY
 
 for binary in "$app/NethLocal" "$app/Frameworks/llama.framework/llama" \
-              "$app/Frameworks/Cmlx.framework/Cmlx" "$app/Frameworks/MLX.framework/MLX" \
-              "$app/Frameworks/MLXNN.framework/MLXNN" "$app/Frameworks/MLXOptimizers.framework/MLXOptimizers"; do
+              "$app/Frameworks/Cmlx.framework/Cmlx"; do
     if xcrun otool -l "$binary" | grep 'LC_CODE_SIGNATURE' >/dev/null; then
         codesign --remove-signature "$binary"
     fi

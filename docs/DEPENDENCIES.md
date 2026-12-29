@@ -5,16 +5,16 @@
 | Component | Version / pin | Source |
 | --- | --- | --- |
 | llama.cpp (iOS device framework) | pinned by `scripts/prepare-engine.py` (upstream commit + `llama-qwen-split.patch` + `llama-storage-offload.patch`) | built from source in `scripts/build-ipa.sh` |
-| MLX core frameworks (Cmlx, MLX, MLXNN, MLXOptimizers) | mlx-swift 0.33.1 release xcframeworks, SHA-256 pinned by `scripts/prepare-mlx.py` | ml-explore/mlx-swift GitHub releases |
+| MLX core (Cmlx framework + MLX/MLXNN/MLXOptimizers sources) | mlx-swift 0.33.1, SHA-256 pinned by `scripts/prepare-mlx.py` (prebuilt Cmlx with Metal kernels; Swift layer vendored) | ml-explore/mlx-swift GitHub release + sources |
 | mlx-swift-lm (MLXLLM, MLXLMCommon) | 3.33.0 tarball, SHA-256 pinned, vendored by `scripts/prepare-mlx.py` | ml-explore/mlx-swift-lm |
 | swift-transformers (Tokenizers, Hub, Jinja) | 1.4.0 via Swift Package Manager | huggingface/swift-transformers |
 | HauhauCS Qwen3.5 4B Uncensored Q4_K_M | pinned revision, SHA-256 checked | Hugging Face |
 | Qwen vision projector (optional) | pinned revision, SHA-256 checked | Hugging Face |
 | SQLite (system) | iOS system library | — |
 
-The app links llama.framework, the four MLX frameworks, sqlite3 and system
-frameworks; the MLX libraries and tokenizer compile into a static archive
-through `scripts/build-mlx.sh`. Licenses: MIT (llama.cpp, mlx-swift,
+The app links llama.framework, the Cmlx framework, sqlite3 and system
+frameworks; the MLX Swift layer, the MLX libraries and the tokenizer compile
+into a static archive through `scripts/build-mlx.sh`. Licenses: MIT (llama.cpp, mlx-swift,
 mlx-swift-lm, swift-transformers).
 
 ## Neth Cloud (Colab notebook)
