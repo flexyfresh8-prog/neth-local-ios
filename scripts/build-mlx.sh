@@ -96,6 +96,33 @@ for required in NethMLX MLX MLXLLM MLXLMCommon Tokenizers; do
     fi
 done
 
+# The Swift interfaces of the archive re-export clang modules from the
+# package dependency graph (_NumericsShims, _Atomics, BoringSSL and friends).
+# Expose every top-level clang module declared in the resolved package
+# checkouts behind one extern module map, so the app compiler finds them all
+# with a single include path.
+headers="$output/Headers"
+mkdir -p "$headers"
+shims_map="$headers/module.modulemap"
+seen=":"
+{
+    echo "// clang modules of the MLX package dependency graph"
+    while IFS= read -r -d '' map; do
+        names="$(sed -n 's/^module[[:space:]][[:space:]]*\([A-Za-z0-9_]*\).*/\1/p' "$map")"
+        for name in $names; do
+            case "$seen" in *":$name:"*) continue ;; esac
+            seen="$seen$name:"
+            printf 'extern module %s "%s"\n' "$name" "$map"
+        done
+    done < <(find "$derived/SourcePackages/checkouts" "$package/.build/checkouts" \
+        -name 'module.modulemap' -print0 2>/dev/null | sort -zu)
+} > "$shims_map"
+echo "clang modules: $(grep -c 'extern module' "$shims_map" || true)"
+if ! grep -q '_NumericsShims' "$shims_map"; then
+    echo "The _NumericsShims module map was not found in the package checkouts." >&2
+    exit 1
+fi
+
 # Embed the prebuilt Cmlx framework (C++ core and Metal kernels); the MLX
 # Swift layer and the vendored libraries are in the static archive.
 ditto "$package/Vendor/Cmlx.xcframework/ios-arm64/Cmlx.framework" \

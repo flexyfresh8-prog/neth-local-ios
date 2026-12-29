@@ -42,7 +42,7 @@ xcrun --sdk iphoneos clang++ -target "$target" -isysroot "$sdk" -std=c++17 -O2 \
 xcrun --sdk iphoneos swiftc -target "$target" -sdk "$sdk" -swift-version 5 -O \
     -parse-as-library -module-name NethLocal -import-objc-header App/NethRuntime.h \
     -F "$app/Frameworks" -framework llama \
-    -framework Cmlx -I "$mlx/Modules" "$mlx/libNethMLXAll.a" \
+    -framework Cmlx -I "$mlx/Modules" -I "$mlx/Headers" "$mlx/libNethMLXAll.a" \
     -lc++ -lsqlite3 \
     -Xlinker -rpath -Xlinker '@executable_path/Frameworks' \
     App/*.swift "$work/NethRuntime.o" -o "$app/NethLocal"
