@@ -17,8 +17,11 @@ mkdir -p "$output/Modules" "$output/Frameworks"
 
 cd "$package"
 swift build -c release --swift-sdk "$sdk" --product NethMLX
-products="$(swift build -c release --swift-sdk "$sdk" --show-bin-path)"
 cd "$root"
+
+# The swift-sdk build produces an Xcode-style tree under .build/out with
+# every target's objects and modules under Intermediates.noindex.
+products="$package/.build/out"
 
 # Harvest the compiled objects of every package target into one static
 # archive. The swift-sdk build may produce per-target archives or plain
@@ -30,8 +33,7 @@ while IFS= read -r -d '' object; do
 done < <(find "$products" \( -name '*.a' -o -name '*.o' \) -print0 | sort -z)
 if [ "${#objects[@]}" -eq 0 ]; then
     echo "No compiled objects were produced by the MLX build." >&2
-    echo "The build reported its products in: $products" >&2
-    find "$package/.build" -maxdepth 3 -type d | head -20 >&2
+    find "$products" -maxdepth 4 -type d | head -20 >&2
     exit 1
 fi
 xcrun libtool -static -o "$output/libNethMLXAll.a" "${objects[@]}"
