@@ -65,9 +65,10 @@ with ZipFile(package) as ipa:
         assert package.name == expected, f"Expected {expected}, got {package.name}"
     verify_ios_binary(ipa, app + info["CFBundleExecutable"], executable=True,
                       expected_entitlements=entitlements if impactor else None)
-    frameworks = sorted({name.split("/")[2] for name in names
+    frameworks = sorted({name.split("/")[3] for name in names
                          if name.startswith(app + "Frameworks/") and name.count(".framework/") == 1})
     assert frameworks, "the app embeds no frameworks"
     for framework in frameworks:
-        verify_ios_binary(ipa, app + f"Frameworks/{framework}/{framework}")
+        binary = framework.removesuffix(".framework")
+        verify_ios_binary(ipa, app + f"Frameworks/{framework}/{binary}")
     print(f"Verified {'an Impactor-prepared' if impactor else 'an unsigned'} ARM64 iPad app with {len(frameworks)} frameworks and both memory requests.")
