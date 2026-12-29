@@ -143,7 +143,7 @@ public final class MlxEngine: @unchecked Sendable {
     private func configureMetalCache() {
         guard !cacheConfigured else { return }
         cacheConfigured = true
-        GPU.set(cacheLimit: Self.metalCacheLimit)
+        Memory.cacheLimit = Self.metalCacheLimit
     }
 
     // Reads config.json without loading any weights; returns nil for

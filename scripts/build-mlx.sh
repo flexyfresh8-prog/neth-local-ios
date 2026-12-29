@@ -17,9 +17,8 @@ mkdir -p "$output/Modules" "$output/Frameworks"
 
 cd "$package"
 swift build -c release --swift-sdk "$sdk" --product NethMLX
+products="$(swift build -c release --swift-sdk "$sdk" --show-bin-path)"
 cd "$root"
-
-products="$package/.build/$sdk/release"
 
 # Harvest the static libraries of every package target into one archive.
 # The same library can appear in several build folders; keep one copy of each.
