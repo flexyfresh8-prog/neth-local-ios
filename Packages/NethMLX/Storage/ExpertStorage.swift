@@ -70,21 +70,40 @@ struct TensorLocation: Sendable {
     let shape: [Int]
 }
 
-/// The storage layout of one expert projection (gate, up, down or a fused
-/// gate-up projection).
-struct ExpertProjectionPlan: Sendable {
-    let path: String
-    let experts: Int
+/// One expert's tensors in the checkpoint.
+struct ExpertTensors: Sendable {
     let weight: TensorLocation
     let scales: TensorLocation?
     let biases: TensorLocation?
 
+    var bytes: Int64 { weight.length + (scales?.length ?? 0) + (biases?.length ?? 0) }
+}
+
+/// The storage layout of one expert projection (gate, up, down or a fused
+/// gate-up projection): the tensors of every expert slot, in slot order.
+struct ExpertProjectionPlan: Sendable {
+    let path: String
+    /// Namespace of the expert tensors in the checkpoint; the loader must
+    /// not read anything under it.
+    let namespace: String
+    let experts: Int
+    let tensors: [ExpertTensors]
+
     /// Shape of one expert's packed weights.
-    var expertShape: [Int] { Array(weight.shape.dropFirst()) }
-    var scalesShape: [Int]? { scales.map { Array($0.shape.dropFirst()) } }
-    var biasesShape: [Int]? { biases.map { Array($0.shape.dropFirst()) } }
-    var bytesPerExpert: Int64 {
-        (weight.length + (scales?.length ?? 0) + (biases?.length ?? 0)) / Int64(experts)
+    var expertShape: [Int] { tensors[0].weight.shape }
+    var scalesShape: [Int]? { tensors[0].scales?.shape }
+    var biasesShape: [Int]? { tensors[0].biases?.shape }
+    var bytesPerExpert: Int64 { tensors[0].bytes }
+}
+
+extension TensorLocation {
+    /// The slice of a stacked tensor for one expert: the expert axis comes
+    /// first, so every expert is one contiguous byte range.
+    func expert(_ index: Int, of experts: Int) -> TensorLocation {
+        let stride = length / Int64(experts)
+        return TensorLocation(
+            file: file, offset: offset + stride * Int64(index), length: stride,
+            dtype: dtype, shape: Array(shape.dropFirst()))
     }
 }
 
@@ -355,9 +374,11 @@ public final class ExpertStorage: @unchecked Sendable {
             }
 
             var planned: [ExpertProjectionPlan] = []
+            let perExpert = ExpertStorage.perExpertProjections(tensors)
             for (path, module) in model.leafModules().flattened() {
                 guard let linear = module as? SwitchLinear else { continue }
-                planned.append(try plan(path: path, linear: linear, tensors: tensors, quantizing: quantizing))
+                planned.append(try plan(
+                    path: path, linear: linear, tensors: tensors, perExpert: perExpert, quantizing: quantizing))
             }
             guard !planned.isEmpty else {
                 throw ExpertStorageError.unsupported("its experts are not routed through switch projections")
@@ -376,39 +397,103 @@ public final class ExpertStorage: @unchecked Sendable {
             statusValue = ExpertStorageStatus(
                 active: true, projections: planned.count, experts: planned[0].experts,
                 coldBytes: coldBytes, hotBytes: hotBytes, cacheBytes: cacheBytes)
-            return planned.map(\.path)
+            return planned.map(\.namespace)
         }
     }
 
     private func plan(
-        path: String, linear: SwitchLinear, tensors: [String: TensorLocation], quantizing: Bool
+        path: String, linear: SwitchLinear, tensors: [String: TensorLocation],
+        perExpert: [String: Set<String>], quantizing: Bool
     ) throws -> ExpertProjectionPlan {
         let experts = linear.numExperts
-        func stacked(_ name: String) -> TensorLocation? {
-            guard let location = tensors["\(path).\(name)"], location.shape.first == experts,
-                location.shape.count >= 2
-            else { return nil }
-            return location
-        }
-        guard let weight = stacked("weight") else {
-            throw ExpertStorageError.unsupported(
-                "its expert tensors are not stacked; convert it with mlx_lm.convert")
-        }
+        let components = path.split(separator: ".").map(String.init)
+        let projection = components.last ?? path
+        let parent = components.dropLast(2).joined(separator: ".")
+        let quantized = linear is QuantizedSwitchLinear
         guard linear.bias == nil, tensors["\(path).bias"] == nil else {
             throw ExpertStorageError.unsupported("its experts carry biases")
         }
-        if linear is QuantizedSwitchLinear {
-            guard let scales = stacked("scales") else {
-                throw ExpertStorageError.unsupported("its expert scales are missing")
+        // The module declares the shape of one expert's tensors.
+        let weightShape = Array(linear.weight.shape.dropFirst())
+        let scalesShape = quantized ? Array(linear.scales.shape.dropFirst()) : nil
+
+        // Stacked layout: the projection's own tensors hold every expert.
+        if let weight = tensors["\(path).weight"], weight.shape.first == experts,
+            weight.shape.count == weightShape.count + 1
+        {
+            let scales = quantized ? tensors["\(path).scales"] : nil
+            let biases = tensors["\(path).biases"]
+            if !quantized || scales != nil {
+                return ExpertProjectionPlan(
+                    path: path, namespace: path, experts: experts,
+                    tensors: (0 ..< experts).map { index in
+                        ExpertTensors(
+                            weight: weight.expert(index, of: experts),
+                            scales: scales?.expert(index, of: experts),
+                            biases: biases?.expert(index, of: experts))
+                    })
             }
-            return ExpertProjectionPlan(
-                path: path, experts: experts, weight: weight, scales: scales, biases: stacked("biases"))
+        }
+
+        // Per-expert layout: one tensor per expert under the parent module,
+        // named after the checkpoint's own projection names.
+        let candidates = perExpert[parent] ?? []
+        let name: String?
+        if candidates.contains(projection) {
+            name = projection
+        } else if candidates.contains("w1") && candidates.contains("w2") && candidates.contains("w3") {
+            // Mixtral-style checkpoints name the projections w1, w2 and w3.
+            name = ["gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"][projection]
+        } else {
+            name = nil
+        }
+        guard let name, let container = candidates.contains(name) ? perExpertContainer(parent, name, tensors) : nil else {
+            throw ExpertStorageError.unsupported("its expert tensors use unknown names")
+        }
+        var slots: [ExpertTensors] = []
+        for index in 0 ..< experts {
+            let base = "\(parent).\(container).\(index).\(name)."
+            guard let weight = tensors[base + "weight"], weight.shape == weightShape else {
+                throw ExpertStorageError.unsupported("expert \(index) of \(path) is missing")
+            }
+            let scales = tensors[base + "scales"]
+            let biases = tensors[base + "biases"]
+            if quantized ? scales == nil || scales!.shape != scalesShape : scales != nil {
+                throw ExpertStorageError.unsupported("the expert scales of \(path) do not match")
+            }
+            slots.append(ExpertTensors(weight: weight, scales: scales, biases: biases))
         }
         // Quantizing unquantized experts on load would read them all.
-        guard !quantizing else {
+        guard !quantizing || quantized else {
             throw ExpertStorageError.unsupported("its experts would be quantized while loading")
         }
-        return ExpertProjectionPlan(path: path, experts: experts, weight: weight, scales: nil, biases: nil)
+        return ExpertProjectionPlan(
+            path: path, namespace: "\(parent).\(container)", experts: experts, tensors: slots)
+    }
+
+    /// The checkpoint directory that holds the experts named `name`.
+    private func perExpertContainer(_ parent: String, _ name: String, _ tensors: [String: TensorLocation]) -> String? {
+        let prefix = "\(parent)."
+        for key in tensors.keys where key.hasPrefix(prefix) && key.hasSuffix(".0.\(name).weight") {
+            let container = key.dropFirst(prefix.count).dropLast(".0.\(name).weight".count)
+            if !container.isEmpty { return String(container) }
+        }
+        return nil
+    }
+
+    /// Expert projections found under each parent module in a per-expert
+    /// layout: `model.layers.0.mlp` -> {"gate_proj", "up_proj", ...}.
+    private static func perExpertProjections(_ tensors: [String: TensorLocation]) -> [String: Set<String>] {
+        var result: [String: Set<String>] = [:]
+        for key in tensors.keys {
+            let parts = key.split(separator: ".").map(String.init)
+            // parent.container.0.projection.weight
+            guard parts.count >= 4, parts[parts.count - 3] == "0", parts[parts.count - 1] == "weight" else {
+                continue
+            }
+            result[parts.dropLast(3).joined(separator: "."), default: []].insert(parts[parts.count - 2])
+        }
+        return result
     }
 
     /// Applies the non-expert weights and installs the storage-backed expert
@@ -452,33 +537,30 @@ public final class ExpertStorage: @unchecked Sendable {
     /// stacks them for the gather matmul. Appends zero experts so routes
     /// outside the chunk contribute nothing.
     func stacked(for experts: [Int], plan: ExpertProjectionPlan, padding: Int) -> LocalExperts {
-        let file = lock.withLock { files[plan.weight.file] }
+        let files = lock.withLock { self.files }
         var cached: [ExpertSlice?] = experts.map { cache.slice(forKey: key(plan, $0)) }
-        let box = SliceBox(count: experts.count * (plan.scales == nil ? 1 : 2) + (plan.biases == nil ? 0 : experts.count))
+        let box = SliceBox(count: experts.count * (plan.tensors[0].scales == nil ? 1 : 2) + (plan.tensors[0].biases == nil ? 0 : experts.count))
         let reads = experts.indices.filter { cached[$0] == nil }
         DispatchQueue.concurrentPerform(iterations: reads.count) { index in
-            let expert = experts[reads[index]]
-            let stride = plan.weight.length / Int64(plan.experts)
-            box.data[index] = file.bytes(
-                offset: plan.weight.offset + stride * Int64(expert), length: stride)
-            if let scales = plan.scales {
-                let stride = scales.length / Int64(plan.experts)
-                box.data[reads.count + index] = file.bytes(
-                    offset: scales.offset + stride * Int64(expert), length: stride)
+            let tensors = plan.tensors[experts[reads[index]]]
+            box.data[index] = files[tensors.weight.file].bytes(
+                offset: tensors.weight.offset, length: tensors.weight.length)
+            if let scales = tensors.scales {
+                box.data[reads.count + index] = files[scales.file].bytes(
+                    offset: scales.offset, length: scales.length)
             }
-            if let biases = plan.biases {
-                let stride = biases.length / Int64(plan.experts)
-                box.data[2 * reads.count + index] = file.bytes(
-                    offset: biases.offset + stride * Int64(expert), length: stride)
+            if let biases = tensors.biases {
+                box.data[2 * reads.count + index] = files[biases.file].bytes(
+                    offset: biases.offset, length: biases.length)
             }
         }
         for (index, expert) in reads.enumerated() {
             let slice = ExpertSlice(
-                weight: MLXArray(box.data[index] ?? Data(), plan.expertShape, dtype: plan.weight.dtype),
-                scales: plan.scales.map {
+                weight: MLXArray(box.data[index] ?? Data(), plan.expertShape, dtype: plan.tensors[0].weight.dtype),
+                scales: plan.tensors[0].scales.map {
                     MLXArray(box.data[reads.count + index] ?? Data(), plan.scalesShape!, dtype: $0.dtype)
                 },
-                biases: plan.biases.map {
+                biases: plan.tensors[0].biases.map {
                     MLXArray(box.data[2 * reads.count + index] ?? Data(), plan.biasesShape!, dtype: $0.dtype)
                 },
                 bytes: plan.bytesPerExpert)
@@ -491,20 +573,20 @@ public final class ExpertStorage: @unchecked Sendable {
         var biases = found.compactMap(\.biases)
         if padding > 0 {
             weights.append(contentsOf: repeatElement(
-                MLXArray.zeros(plan.expertShape, dtype: plan.weight.dtype), count: padding))
-            if plan.scales != nil {
+                MLXArray.zeros(plan.expertShape, dtype: plan.tensors[0].weight.dtype), count: padding))
+            if plan.tensors[0].scales != nil {
                 scales.append(contentsOf: repeatElement(
-                    MLXArray.zeros(plan.scalesShape!, dtype: plan.scales!.dtype), count: padding))
+                    MLXArray.zeros(plan.scalesShape!, dtype: plan.tensors[0].scales!.dtype), count: padding))
             }
-            if plan.biases != nil {
+            if plan.tensors[0].biases != nil {
                 biases.append(contentsOf: repeatElement(
-                    MLXArray.zeros(plan.biasesShape!, dtype: plan.biases!.dtype), count: padding))
+                    MLXArray.zeros(plan.biasesShape!, dtype: plan.tensors[0].biases!.dtype), count: padding))
             }
         }
         return LocalExperts(
             weights: MLX.concatenated(weights),
-            scales: plan.scales == nil ? nil : MLX.concatenated(scales),
-            biases: plan.biases == nil ? nil : MLX.concatenated(biases))
+            scales: plan.tensors[0].scales == nil ? nil : MLX.concatenated(scales),
+            biases: plan.tensors[0].biases == nil ? nil : MLX.concatenated(biases))
     }
 
     func chunkCapacity(for plan: ExpertProjectionPlan) -> Int {
