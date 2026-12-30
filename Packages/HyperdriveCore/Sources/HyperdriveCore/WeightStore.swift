@@ -322,31 +322,25 @@ public final class VirtualSafetensors {
         self.copied = segments.map { _ in 0 }
     }
 
-    /// Serializes the header. The data offsets it names depend on its own
-    /// length, so it is rebuilt until the length is stable.
+    /// Serializes the header. Safetensors data offsets are relative to the
+    /// start of the data block, which follows the header, so the header does
+    /// not depend on its own length.
     private static func header(_ segments: [Segment]) -> Data {
-        var dataStart: Int64 = 0
-        var header = Data()
-        for _ in 0 ..< 16 {
-            var entries: [String: Any] = [:]
-            for segment in segments {
-                entries[segment.name] = [
-                    "dtype": segment.dtype.rawValue,
-                    "shape": segment.shape,
-                    "data_offsets": [dataStart + segment.start, dataStart + segment.start + segment.length],
-                ]
-            }
-            guard let json = try? JSONSerialization.data(withJSONObject: entries, options: [.sortedKeys]) else {
-                return Data()
-            }
-            header = json
-            if 8 + json.count == dataStart { break }
-            dataStart = Int64(8 + json.count)
+        var entries: [String: Any] = [:]
+        for segment in segments {
+            entries[segment.name] = [
+                "dtype": segment.dtype.rawValue,
+                "shape": segment.shape,
+                "data_offsets": [segment.start, segment.start + segment.length],
+            ]
+        }
+        guard let json = try? JSONSerialization.data(withJSONObject: entries, options: [.sortedKeys]) else {
+            return Data()
         }
         var data = Data(count: 0)
-        var length = UInt64(header.count).littleEndian
+        var length = UInt64(json.count).littleEndian
         withUnsafeBytes(of: &length) { data.append(contentsOf: $0) }
-        data.append(header)
+        data.append(json)
         return data
     }
 

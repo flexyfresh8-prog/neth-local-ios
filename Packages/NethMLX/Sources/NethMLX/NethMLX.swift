@@ -6,6 +6,7 @@
 // tokenizer.
 
 import Foundation
+import HyperdriveCore
 import MLX
 import MLXLLM
 import MLXLMCommon
@@ -29,7 +30,7 @@ public struct MlxModelSummary: Sendable, Equatable {
 
 /// The storage offload decision for a loaded model: when a mixture-of-experts
 /// model does not fit in memory, its routed experts stay on storage and only
-/// the experts each token uses are read back.
+/// the experts each token uses are read back (Hyperdrive).
 public struct MlxStorageInfo: Sendable, Equatable {
     public let active: Bool
     public let projections: Int
@@ -38,15 +39,165 @@ public struct MlxStorageInfo: Sendable, Equatable {
     public let coldBytes: Int64
     /// Tensors read into memory.
     public let hotBytes: Int64
+    /// Expert biases kept resident in memory.
+    public let biasBytes: Int64
     /// Budget of the in-memory cache for recently used experts.
     public let cacheBytes: Int64
+    /// Architecture adapter the plan was validated against ("" when unknown).
+    public let architecture: String
+    /// Reads ahead the experts the next passes are likely to use.
+    public let prefetch: Bool
+    /// How the weight files are read.
+    public let ioMode: String
+    /// Reads are verified against per-tensor checksums.
+    public let verifying: Bool
 
     public static let inactive = MlxStorageInfo(
-        active: false, projections: 0, experts: 0, coldBytes: 0, hotBytes: 0, cacheBytes: 0)
+        active: false, projections: 0, experts: 0, coldBytes: 0, hotBytes: 0, biasBytes: 0, cacheBytes: 0,
+        architecture: "", prefetch: false, ioMode: "", verifying: false)
+
+    init(_ status: ExpertStorageStatus) {
+        active = status.active
+        projections = status.projections
+        experts = status.experts
+        coldBytes = status.coldBytes
+        hotBytes = status.hotBytes
+        biasBytes = status.biasBytes
+        cacheBytes = status.cacheBytes
+        architecture = status.architecture
+        prefetch = status.prefetch
+        ioMode = status.ioMode.rawValue
+        verifying = status.verifying
+    }
 }
 
 /// When the MLX engine keeps the routed experts of a model on storage.
 public typealias MlxStorageMode = ExpertStorageMode
+
+/// Tunables of the storage offload: prefetch, I/O mode, checksum verification,
+/// the per-expert compute path and the cache policy. See ``HyperdriveOptions``.
+public typealias MlxHyperdriveOptions = HyperdriveOptions
+
+/// What the Hyperdrive engine did since the model loaded. Every counter is
+/// since the load; ``delta(since:)`` gives the difference between two
+/// snapshots, with the rates recomputed over the interval.
+public struct MlxHyperdriveStats: Sendable, Equatable {
+    /// Experts found in the cache when a token routed to them.
+    public var hits: Int
+    /// Of which were read ahead by the prefetch engine.
+    public var prefetchHits: Int
+    /// Experts a token needed that were not in the cache.
+    public var misses: Int
+    /// Demands that waited for a speculative read already in flight.
+    public var joinedReads: Int
+    public var evictions: Int
+    public var evictionBytes: Int64
+    /// Speculative reads evicted before any token used them.
+    public var prefetchWasted: Int
+    /// Reads from storage (every tier-3 read of an expert).
+    public var ssdReads: Int
+    public var ssdBytesRead: Int64
+    /// Nanoseconds spent reading, over all reads.
+    public var readNanoseconds: Int64
+    /// Nanoseconds the demand path waited for reads.
+    public var demandWaitNanoseconds: Int64
+    public var prefetchIssued: Int
+    public var prefetchBytes: Int64
+    public var prefetchCancelled: Int
+    public var prefetchRefused: Int
+    /// Forward passes (a pass over every layer group).
+    public var steps: Int
+    public var decodeSteps: Int
+    public var cacheBytes: Int64
+    public var cacheUnits: Int
+    public var peakCacheBytes: Int64
+    public var budgetBytes: Int64
+    public var hotUnits: Int
+    public var warmUnits: Int
+    public var probationUnits: Int
+    public var prefetchUnits: Int
+    /// hits / (hits + misses); 0 before the first demand.
+    public var hitRate: Double
+    /// Prefetch reads a token used / prefetch reads issued; 0 without prefetch.
+    public var prefetchAccuracy: Double
+    public var averageReadMilliseconds: Double
+    /// Storage bytes per forward pass.
+    public var ssdBytesPerStep: Double
+    /// Nanoseconds the demand path waited, per forward pass.
+    public var demandWaitFraction: Double
+
+    public init(_ snapshot: TelemetrySnapshot) {
+        let source = snapshot
+        hits = source.hits
+        prefetchHits = source.prefetchHits
+        misses = source.misses
+        joinedReads = source.joinedReads
+        evictions = source.evictions
+        evictionBytes = source.evictionBytes
+        prefetchWasted = source.prefetchWasted
+        ssdReads = source.ssdReads
+        ssdBytesRead = source.ssdBytesRead
+        readNanoseconds = source.readNanoseconds
+        demandWaitNanoseconds = source.demandWaitNanoseconds
+        prefetchIssued = source.prefetchIssued
+        prefetchBytes = source.prefetchBytes
+        prefetchCancelled = source.prefetchCancelled
+        prefetchRefused = source.prefetchRefused
+        steps = source.steps
+        decodeSteps = source.decodeSteps
+        cacheBytes = source.cacheBytes
+        cacheUnits = source.cacheUnits
+        peakCacheBytes = source.peakCacheBytes
+        budgetBytes = source.budgetBytes
+        hotUnits = source.hotUnits
+        warmUnits = source.warmUnits
+        probationUnits = source.probationUnits
+        prefetchUnits = source.prefetchUnits
+        hitRate = source.hitRate
+        prefetchAccuracy = source.prefetchAccuracy
+        averageReadMilliseconds = source.averageReadMilliseconds
+        ssdBytesPerStep = source.ssdBytesPerStep
+        demandWaitFraction = source.demandWaitFraction
+    }
+
+    /// What happened between `base` and this snapshot. Occupancy fields are
+    /// this snapshot's (the cache has no interval); the peak is the higher of
+    /// the two, so a caller that sampled right before the interval still sees
+    /// the interval's peak only if it exceeded the earlier peak.
+    public func delta(since base: MlxHyperdriveStats) -> MlxHyperdriveStats {
+        MlxHyperdriveStats(TelemetrySnapshot(
+            hits: hits - base.hits, prefetchHits: prefetchHits - base.prefetchHits,
+            misses: misses - base.misses, joinedReads: joinedReads - base.joinedReads,
+            evictions: evictions - base.evictions, evictionBytes: evictionBytes - base.evictionBytes,
+            prefetchWasted: prefetchWasted - base.prefetchWasted, ssdReads: ssdReads - base.ssdReads,
+            ssdBytesRead: ssdBytesRead - base.ssdBytesRead,
+            readNanoseconds: readNanoseconds - base.readNanoseconds,
+            demandWaitNanoseconds: demandWaitNanoseconds - base.demandWaitNanoseconds,
+            prefetchIssued: prefetchIssued - base.prefetchIssued,
+            prefetchBytes: prefetchBytes - base.prefetchBytes,
+            prefetchCancelled: prefetchCancelled - base.prefetchCancelled,
+            prefetchRefused: prefetchRefused - base.prefetchRefused,
+            steps: steps - base.steps, decodeSteps: decodeSteps - base.decodeSteps,
+            cacheBytes: cacheBytes, cacheUnits: cacheUnits, peakCacheBytes: peakCacheBytes,
+            budgetBytes: budgetBytes, hotUnits: hotUnits, warmUnits: warmUnits,
+            probationUnits: probationUnits, prefetchUnits: prefetchUnits))
+    }
+}
+
+/// The outcome of a full verification pass over the experts on storage.
+public struct MlxVerification: Sendable, Equatable {
+    public let tensors: Int
+    /// Tensors that differ from the checksum index, "group/expert/name".
+    public let mismatches: [String]
+    /// Tensors of the index the files no longer hold.
+    public let unreadable: [String]
+
+    init(_ verification: ExpertStorage.Verification) {
+        tensors = verification.tensors
+        mismatches = verification.mismatches
+        unreadable = verification.unreadable
+    }
+}
 
 public enum MlxRole: String, Sendable {
     case user
@@ -206,17 +357,31 @@ public final class MlxEngine: @unchecked Sendable {
         state.withLock { $0.summary }
     }
 
+    /// What the Hyperdrive engine did since the model loaded; nil without offload.
+    public func hyperdriveStats() -> MlxHyperdriveStats? {
+        ExpertStorage.shared.snapshot.map(MlxHyperdriveStats.init)
+    }
+
+    /// Reads every expert on storage once and compares each tensor with the
+    /// checksums recorded for it.
+    public func verifyExperts(progress: (@Sendable (Int, Int) -> Void)? = nil) async throws -> MlxVerification {
+        MlxVerification(try ExpertStorage.shared.verifyExperts(progress: progress))
+    }
+
     /// Loads a model. A mixture-of-experts model whose routed experts do not
-    /// fit in memory keeps them on storage, reading back the experts each
-    /// token routes to.
+    /// fit in memory keeps them on storage (Hyperdrive): the experts each
+    /// token routes to are read into a segmented cache, the likely next ones
+    /// are read ahead, and the expert biases stay resident.
     ///
     /// - Parameters:
     ///   - storage: when to keep the experts on storage
-    ///   - cacheBytes: budget of the in-memory expert cache (0: automatic)
-    ///   - chunkBytes: experts read at once while prefilling (0: automatic)
+    ///   - cacheBytes: budget of the in-memory expert cache (0: everything the
+    ///     resident weights leave free, above the engine's reserve)
+    ///   - chunkBytes: experts stacked at once while prefilling (0: default)
+    ///   - options: prefetch, I/O mode, checksum verification and cache policy
     public func load(
         directory: URL, storage: MlxStorageMode = .automatic,
-        cacheBytes: Int64 = 0, chunkBytes: Int64 = 0
+        cacheBytes: Int64 = 0, chunkBytes: Int64 = 0, options: MlxHyperdriveOptions = HyperdriveOptions()
     ) async throws -> MlxModelSummary {
         let resolved = Self.summarize(directory: directory)
         guard var resolved else {
@@ -224,7 +389,8 @@ public final class MlxEngine: @unchecked Sendable {
         }
         unload()
         configureMetalCache()
-        ExpertStorage.shared.configure(mode: storage, cacheBytes: cacheBytes, chunkBytes: chunkBytes)
+        ExpertStorage.shared.configure(
+            mode: storage, cacheBytes: cacheBytes, chunkBytes: chunkBytes, options: options)
         let loaded: ModelContainer
         do {
             loaded = try await LLMModelFactory.shared.loadContainer(
@@ -240,11 +406,7 @@ public final class MlxEngine: @unchecked Sendable {
             throw error
         }
         let offload = ExpertStorage.shared.status
-        if offload.active {
-            resolved.storage = MlxStorageInfo(
-                active: true, projections: offload.projections, experts: offload.experts,
-                coldBytes: offload.coldBytes, hotBytes: offload.hotBytes, cacheBytes: offload.cacheBytes)
-        }
+        if offload.active { resolved.storage = MlxStorageInfo(offload) }
         let summary = resolved
         state.withLock {
             $0.container = loaded
@@ -286,6 +448,9 @@ public final class MlxEngine: @unchecked Sendable {
                         switch generation {
                         case .chunk(let text):
                             tokens += 1
+                            // A storage projection that failed stops the reply
+                            // here rather than passing its NaN output off as tokens.
+                            if let failure = ExpertStorage.shared.consumeFailure() { throw failure }
                             continuation.yield(.text(text))
                             continuation.yield(.progress(tokens: tokens, seconds: -start.timeIntervalSinceNow))
                         case .reasoning(let text):

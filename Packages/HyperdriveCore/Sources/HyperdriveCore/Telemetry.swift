@@ -56,6 +56,35 @@ public struct TelemetrySnapshot: Sendable, Equatable {
     public var probationUnits: Int = 0
     public var prefetchUnits: Int = 0
 
+    /// A snapshot with explicit values; every field defaults to zero.
+    public init(hits: Int = 0, prefetchHits: Int = 0, misses: Int = 0, joinedReads: Int = 0, evictions: Int = 0, evictionBytes: Int64 = 0, prefetchWasted: Int = 0, ssdReads: Int = 0, ssdBytesRead: Int64 = 0, readNanoseconds: Int64 = 0, demandWaitNanoseconds: Int64 = 0, prefetchIssued: Int = 0, prefetchBytes: Int64 = 0, prefetchCancelled: Int = 0, prefetchRefused: Int = 0, steps: Int = 0, decodeSteps: Int = 0, cacheBytes: Int64 = 0, cacheUnits: Int = 0, peakCacheBytes: Int64 = 0, budgetBytes: Int64 = 0, hotUnits: Int = 0, warmUnits: Int = 0, probationUnits: Int = 0, prefetchUnits: Int = 0) {
+        self.hits = hits
+        self.prefetchHits = prefetchHits
+        self.misses = misses
+        self.joinedReads = joinedReads
+        self.evictions = evictions
+        self.evictionBytes = evictionBytes
+        self.prefetchWasted = prefetchWasted
+        self.ssdReads = ssdReads
+        self.ssdBytesRead = ssdBytesRead
+        self.readNanoseconds = readNanoseconds
+        self.demandWaitNanoseconds = demandWaitNanoseconds
+        self.prefetchIssued = prefetchIssued
+        self.prefetchBytes = prefetchBytes
+        self.prefetchCancelled = prefetchCancelled
+        self.prefetchRefused = prefetchRefused
+        self.steps = steps
+        self.decodeSteps = decodeSteps
+        self.cacheBytes = cacheBytes
+        self.cacheUnits = cacheUnits
+        self.peakCacheBytes = peakCacheBytes
+        self.budgetBytes = budgetBytes
+        self.hotUnits = hotUnits
+        self.warmUnits = warmUnits
+        self.probationUnits = probationUnits
+        self.prefetchUnits = prefetchUnits
+    }
+
     /// Fraction of routed experts served from memory, by count.
     public var hitRate: Double {
         let total = hits + misses

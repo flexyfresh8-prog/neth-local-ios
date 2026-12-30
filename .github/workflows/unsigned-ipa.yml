@@ -3,12 +3,26 @@ name: Build Neth Local apps
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, hyperdrive-a16]
 
 permissions:
   contents: read
 
 jobs:
+  hyperdrive-core:
+    # The storage-backed expert engine is pure Swift: its tests run on Linux.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: '6.2'
+      - name: Test the expert engine
+        working-directory: Packages/HyperdriveCore
+        run: swift test
   build:
     # The MLX 0.33.1 frameworks are built with the Xcode 27 toolchain
     # (Swift 6.4); the xcode-27 image is the first to carry it.
@@ -29,7 +43,7 @@ jobs:
       - name: Check the MLX engine on Apple Silicon
         run: |
           python3 -m venv "$RUNNER_TEMP/mlxvenv"
-          "$RUNNER_TEMP/mlxvenv/bin/pip" install --quiet huggingface_hub
+          "$RUNNER_TEMP/mlxvenv/bin/pip" install --quiet huggingface_hub numpy
           "$RUNNER_TEMP/mlxvenv/bin/python" scripts/prepare-mlx.py
           model="$RUNNER_TEMP/mlx-check-model"
           "$RUNNER_TEMP/mlxvenv/bin/python" scripts/fetch-mlx-check-model.py "$model"
@@ -42,8 +56,36 @@ jobs:
             mlx-community/OLMoE-1B-7B-0125-Instruct-4bit
           MLX_CHECK_STORAGE=1 MLX_CHECK_CHUNK_BYTES=5242880 \
             Packages/NethMLX/.build/release/mlx-check "$moe" "Name three colors and stop."
+          # GPT-OSS experts carry biases: the synthetic checkpoints (mxfp4 and
+          # affine, with checksums) must match the resident model in every
+          # offload configuration, then benchmark them.
+          for variant in mxfp4 affine; do
+            fixture="$RUNNER_TEMP/gptoss-$variant"
+            if [ "$variant" = affine ]; then
+              "$RUNNER_TEMP/mlxvenv/bin/python" scripts/make-gptoss-fixture.py "$fixture" --affine
+            else
+              "$RUNNER_TEMP/mlxvenv/bin/python" scripts/make-gptoss-fixture.py "$fixture"
+            fi
+            MLX_CHECK_STORAGE=1 MLX_CHECK_VERIFY=1 MLX_CHECK_CONFIGS=all MLX_CHECK_CHUNK_BYTES=8192 \
+              Packages/NethMLX/.build/release/mlx-check "$fixture" "Name three colors and stop."
+            MLX_CHECK_BENCH=1 MLX_CHECK_TRIALS=2 MLX_CHECK_TOKENS=32 MLX_CHECK_VERIFY=1 \
+              MLX_CHECK_REPORT="$RUNNER_TEMP/bench-gptoss-$variant.json" \
+              Packages/NethMLX/.build/release/mlx-check "$fixture" "Name three colors and stop."
+          done
+          # The OLMoE benchmark, three trials per configuration, goes to the
+          # report artifact. Its numbers are this Mac runner's, not an iPad's.
+          MLX_CHECK_BENCH=1 MLX_CHECK_TRIALS=3 MLX_CHECK_TOKENS=96 \
+            MLX_CHECK_REPORT="$RUNNER_TEMP/bench-olmoe.json" \
+            Packages/NethMLX/.build/release/mlx-check "$moe" "Name three colors and stop."
+          mkdir -p out/bench
+          cp "$RUNNER_TEMP"/bench-*.json out/bench/
       - name: Build and verify iPad packages
         run: bash scripts/build-ipa.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: hyperdrive-benchmarks
+          path: out/bench/*.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@v6
         with:
           name: NethLocal-iPad

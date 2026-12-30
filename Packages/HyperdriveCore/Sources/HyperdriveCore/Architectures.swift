@@ -145,6 +145,7 @@ public enum Architectures {
         let declared = (modelType ?? "").lowercased()
         if let known = all.first(where: { architecture in
             architecture.modelTypes.contains(where: { declared.contains($0) })
+                || architecture.name == declared
         }) {
             return known
         }

@@ -10,7 +10,11 @@ release and vendors:
 - the MLXLLM / MLXLMCommon sources from mlx-swift-lm 3.33.0,
 
 all pinned by SHA-256, into Packages/NethMLX/Vendor, and writes the package
-manifest. scripts/build-mlx.sh compiles the package for iPadOS.
+manifest. The storage offload (the Hyperdrive engine's MLX glue in
+Packages/NethMLX/Storage) is compiled as part of MLXLMCommon, next to the
+loader and the switch layers it extends, and depends on the local
+Packages/HyperdriveCore package. scripts/build-mlx.sh compiles the package
+for iPadOS.
 """
 
 from hashlib import sha256
@@ -61,6 +65,8 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/huggingface/swift-transformers", exact: "{st}"),
         .package(url: "https://github.com/apple/swift-numerics", exact: "1.0.2"),
+        // The storage-backed expert engine (planning, cache, prefetch, I/O).
+        .package(path: "../HyperdriveCore"),
     ],
     targets: [
         .binaryTarget(name: "Cmlx", path: "Vendor/Cmlx.xcframework"),
@@ -92,6 +98,7 @@ let package = Package(
                 .byName(name: "MLXNN"),
                 .byName(name: "MLXOptimizers"),
                 .byName(name: "Cmlx"),
+                .product(name: "HyperdriveCore", package: "HyperdriveCore"),
             ],
             path: "Vendor/MLXLMCommon",
             exclude: ["README.md", "Documentation.docc"]
@@ -113,6 +120,7 @@ let package = Package(
             dependencies: [
                 "MLXLLM",
                 .byName(name: "MLX"),
+                .product(name: "HyperdriveCore", package: "HyperdriveCore"),
                 .byName(name: "Cmlx"),
                 .product(name: "Tokenizers", package: "swift-transformers"),
             ],
@@ -124,6 +132,7 @@ let package = Package(
                 "NethMLX",
                 .byName(name: "MLX"),
                 .byName(name: "Cmlx"),
+                .product(name: "HyperdriveCore", package: "HyperdriveCore"),
             ],
             path: "checks/mlx-check"
         ),
@@ -232,11 +241,13 @@ def write_manifest() -> None:
         manifest.write_text(content)
 
 
-# Storage offload: the engine itself lives in Packages/NethMLX/Storage and is
-# compiled as part of MLXLMCommon, next to the classes it extends. The weight
-# loader asks it to plan the offload before reading any tensor and applies the
-# non-expert weights itself when it engaged.
-STORAGE_SOURCE = PACKAGE / "Storage" / "ExpertStorage.swift"
+# Storage offload (Hyperdrive): the MLX glue lives in Packages/NethMLX/Storage
+# and is compiled as part of MLXLMCommon, next to the loader and the switch
+# layers it extends; the engine itself is the local HyperdriveCore package.
+# The weight loader asks it to plan the offload before reading any tensor and
+# applies the non-expert weights itself when it engaged.
+STORAGE_SOURCES = PACKAGE / "Storage"
+STORAGE_FILES = "ExpertStorage.swift ExpertReader.swift ExpertLoader.swift StorageLayers.swift"
 
 LOAD_NAMESPACES = """    let excludedNamespaces =
         try prepareComponents(
@@ -302,10 +313,12 @@ def apply_storage_offload() -> None:
     common = PACKAGE / "Vendor" / "MLXLMCommon"
     if not common.is_dir():
         return
-    target = common / "ExpertStorage.swift"
-    source = STORAGE_SOURCE.read_text()
-    if not target.is_file() or target.read_text() != source:
-        target.write_text(source)
+    sources = sorted(STORAGE_FILES.split())
+    for name in sources:
+        target = common / name
+        source = (STORAGE_SOURCES / name).read_text()
+        if not target.is_file() or target.read_text() != source:
+            target.write_text(source)
 
     def patch(name: str, anchor: str, replacement: str) -> None:
         path = common / name

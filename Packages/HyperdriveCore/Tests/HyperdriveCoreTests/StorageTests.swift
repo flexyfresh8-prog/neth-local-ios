@@ -85,13 +85,15 @@ final class StorageTests: XCTestCase {
         XCTAssertEqual(virtual.dataStart, 8 + Int64(headerData.count))
         XCTAssertEqual(virtual.size, virtual.dataStart + virtual.dataBytes)
 
-        // Then each tensor at its offset: the bytes are the checkpoint's, and
-        // every segment hashes to the hash of the expert's own tensor bytes.
+        // Then each tensor at its offset, relative to the data block as the
+        // format defines them: the bytes are the checkpoint's, and every
+        // segment hashes to the hash of the expert's own tensor bytes.
         let block = "model.layers.0.mlp.switch_mlp"
         let experts = 8
         for (index, segment) in virtual.segments.enumerated() {
             let offsets = header?[segment.name]?["data_offsets"] as? [Int]
-            XCTAssertEqual(offsets, [Int(virtual.dataStart + segment.start), Int(virtual.dataStart + segment.start + segment.length)])
+            XCTAssertEqual(offsets, [Int(segment.start), Int(segment.start + segment.length)])
+            XCTAssertEqual(offsets?.last, index == virtual.segments.count - 1 ? Int(virtual.dataBytes) : Int(virtual.segments[index + 1].start))
             let expected = Self.slice(fixture.tensors["\(block).\(segment.name)"]!, expert: 5, experts: experts)
             XCTAssertEqual(try read(virtual, virtual.dataStart + segment.start, Int(segment.length)), expected)
             XCTAssertEqual(virtual.digest(of: index), XXHash64.digest(Data(expected)))
