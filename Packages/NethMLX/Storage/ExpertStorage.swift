@@ -290,8 +290,15 @@ public final class ExpertStorage: @unchecked Sendable {
         return min(1024 * 1024 * 1024, max(128 * 1024 * 1024, available / 4))
     }
 
+    /// Memory the app may still allocate. The precise figure exists on iOS;
+    /// macOS reports physical memory, which keeps automatic mode conservative
+    /// on a dev machine while forced mode still exercises the offload.
     public static var availableMemory: Int64 {
+        #if os(iOS)
         Int64(os_proc_available_memory())
+        #else
+        Int64(ProcessInfo.processInfo.physicalMemory)
+        #endif
     }
 
     /// Sets the policy for the next model load.
