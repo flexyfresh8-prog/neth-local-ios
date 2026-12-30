@@ -286,7 +286,7 @@ public final class ExpertStorage: @unchecked Sendable {
 
     /// A quarter of the available memory, between 128 MB and 1 GB.
     public static func defaultCacheBytes() -> Int64 {
-        let available = Int64(os_proc_available_memory())
+        let available = availableMemory
         return min(1024 * 1024 * 1024, max(128 * 1024 * 1024, available / 4))
     }
 
