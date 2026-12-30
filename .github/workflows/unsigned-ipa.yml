@@ -35,6 +35,13 @@ jobs:
           "$RUNNER_TEMP/mlxvenv/bin/python" scripts/fetch-mlx-check-model.py "$model"
           (cd Packages/NethMLX && swift build -c release --product mlx-check)
           Packages/NethMLX/.build/release/mlx-check "$model"
+          # A quantized mixture-of-experts model must reply the same with its
+          # experts on storage (read a few at a time) as fully resident.
+          moe="$RUNNER_TEMP/mlx-check-moe"
+          "$RUNNER_TEMP/mlxvenv/bin/python" scripts/fetch-mlx-check-model.py "$moe" \
+            mlx-community/OLMoE-1B-7B-0125-Instruct-4bit
+          MLX_CHECK_STORAGE=1 MLX_CHECK_CHUNK_BYTES=5242880 \
+            Packages/NethMLX/.build/release/mlx-check "$moe" "Name three colors and stop."
       - name: Build and verify iPad packages
         run: bash scripts/build-ipa.sh
       - uses: actions/upload-artifact@v6

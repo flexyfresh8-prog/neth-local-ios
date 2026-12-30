@@ -24,7 +24,29 @@ public struct MlxModelSummary: Sendable, Equatable {
     public let architecture: String
     public let contextLength: Int
     public let parameterBytes: Int64
+    public var storage: MlxStorageInfo = .inactive
 }
+
+/// The storage offload decision for a loaded model: when a mixture-of-experts
+/// model does not fit in memory, its routed experts stay on storage and only
+/// the experts each token uses are read back.
+public struct MlxStorageInfo: Sendable, Equatable {
+    public let active: Bool
+    public let projections: Int
+    public let experts: Int
+    /// Expert tensors left on storage.
+    public let coldBytes: Int64
+    /// Tensors read into memory.
+    public let hotBytes: Int64
+    /// Budget of the in-memory cache for recently used experts.
+    public let cacheBytes: Int64
+
+    public static let inactive = MlxStorageInfo(
+        active: false, projections: 0, experts: 0, coldBytes: 0, hotBytes: 0, cacheBytes: 0)
+}
+
+/// When the MLX engine keeps the routed experts of a model on storage.
+public typealias MlxStorageMode = ExpertStorageMode
 
 public enum MlxRole: String, Sendable {
     case user
@@ -184,19 +206,44 @@ public final class MlxEngine: @unchecked Sendable {
         state.withLock { $0.summary }
     }
 
-    public func load(directory: URL) async throws -> MlxModelSummary {
+    /// Loads a model. A mixture-of-experts model whose routed experts do not
+    /// fit in memory keeps them on storage, reading back the experts each
+    /// token routes to.
+    ///
+    /// - Parameters:
+    ///   - storage: when to keep the experts on storage
+    ///   - cacheBytes: budget of the in-memory expert cache (0: automatic)
+    ///   - chunkBytes: experts read at once while prefilling (0: automatic)
+    public func load(
+        directory: URL, storage: MlxStorageMode = .automatic,
+        cacheBytes: Int64 = 0, chunkBytes: Int64 = 0
+    ) async throws -> MlxModelSummary {
         let resolved = Self.summarize(directory: directory)
-        guard let resolved else {
+        guard var resolved else {
             throw MlxError.unsupportedModel("choose a folder with config.json and safetensors weights")
         }
         unload()
         configureMetalCache()
+        ExpertStorage.shared.configure(mode: storage, cacheBytes: cacheBytes, chunkBytes: chunkBytes)
         let loaded: ModelContainer
         do {
             loaded = try await LLMModelFactory.shared.loadContainer(
                 from: directory, using: NethTokenizerLoader())
-        } catch let error as ModelFactoryError {
+        } catch let error as ExpertStorageError {
+            ExpertStorage.shared.release()
             throw MlxError.unsupportedModel(error.localizedDescription)
+        } catch let error as ModelFactoryError {
+            ExpertStorage.shared.release()
+            throw MlxError.unsupportedModel(error.localizedDescription)
+        } catch {
+            ExpertStorage.shared.release()
+            throw error
+        }
+        let offload = ExpertStorage.shared.status
+        if offload.active {
+            resolved.storage = MlxStorageInfo(
+                active: true, projections: offload.projections, experts: offload.experts,
+                coldBytes: offload.coldBytes, hotBytes: offload.hotBytes, cacheBytes: offload.cacheBytes)
         }
         state.withLock {
             $0.container = loaded
@@ -270,6 +317,7 @@ public final class MlxEngine: @unchecked Sendable {
     }
 
     public func unload() {
+        ExpertStorage.shared.release()
         state.withLock {
             $0.container = nil
             $0.summary = nil

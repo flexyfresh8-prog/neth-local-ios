@@ -11,6 +11,9 @@ struct EngineSettings: Equatable, Sendable {
     let promptCache: PromptCacheMode
     let windows: WindowsCompute?
     let cloud: CloudCompute?
+    // Routed experts of a mixture-of-experts MLX model stay on storage when
+    // it does not fit in memory (Automatic), always, or never.
+    var mlxStorage: MlxStorageChoice = .automatic
 }
 
 struct RuntimeProfile: Equatable, Sendable {

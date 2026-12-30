@@ -1,0 +1,608 @@
+// Storage offload for mixture-of-experts checkpoints.
+//
+// MLX materializes every tensor of a model in unified memory, so a
+// mixture-of-experts model whose routed experts exceed the memory budget
+// cannot load -- although a token only consults a few experts per layer. In
+// storage mode the loader never reads the expert tensors: each expert
+// projection reads back the experts its tokens route to and keeps the most
+// recently used ones in a small cache. Everything else (attention,
+// embeddings, norms, the router) stays resident.
+//
+// The mechanism relies on two properties of the checkpoint and the model:
+// - quantized MLX checkpoints store the experts of a projection as one
+//   stacked tensor whose leading axis is the expert, so every expert is a
+//   contiguous byte range in the file;
+// - every expert projection is a ``SwitchLinear``, exposed as a leaf module,
+//   which ``Module/update(modules:)`` can replace.
+
+import Foundation
+import MLX
+import MLXNN
+import os
+
+/// How the engine treats the routed experts of a mixture-of-experts model.
+public enum ExpertStorageMode: String, Sendable {
+    /// Offload the experts when the model does not fit in memory.
+    case automatic
+    /// Always offload the experts.
+    case on
+    /// Never offload; a model that does not fit fails to load.
+    case off
+}
+
+/// The outcome of the storage decision for the loaded model.
+public struct ExpertStorageStatus: Sendable, Equatable {
+    public let active: Bool
+    public let projections: Int
+    public let experts: Int
+    /// Expert tensors left on storage.
+    public let coldBytes: Int64
+    /// Tensors read into memory.
+    public let hotBytes: Int64
+    /// Budget of the in-memory cache for recently used experts.
+    public let cacheBytes: Int64
+
+    public static let inactive = ExpertStorageStatus(
+        active: false, projections: 0, experts: 0, coldBytes: 0, hotBytes: 0, cacheBytes: 0)
+}
+
+public enum ExpertStorageError: Error, LocalizedError {
+    case unsupported(String)
+    case tooLarge(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupported(let reason):
+            "Storage offload is not available for this model: \(reason)."
+        case .tooLarge(let reason):
+            "This model does not fit even with storage offload: \(reason)."
+        }
+    }
+}
+
+/// A tensor in a safetensors file.
+struct TensorLocation: Sendable {
+    let file: Int
+    /// Byte offset of the tensor data in the file.
+    let offset: Int64
+    let length: Int64
+    let dtype: DType
+    let shape: [Int]
+}
+
+/// The storage layout of one expert projection (gate, up, down or a fused
+/// gate-up projection).
+struct ExpertProjectionPlan: Sendable {
+    let path: String
+    let experts: Int
+    let weight: TensorLocation
+    let scales: TensorLocation?
+    let biases: TensorLocation?
+
+    /// Shape of one expert's packed weights.
+    var expertShape: [Int] { Array(weight.shape.dropFirst()) }
+    var scalesShape: [Int]? { scales.map { Array($0.shape.dropFirst()) } }
+    var biasesShape: [Int]? { biases.map { Array($0.shape.dropFirst()) } }
+    var bytesPerExpert: Int64 {
+        (weight.length + (scales?.length ?? 0) + (biases?.length ?? 0)) / Int64(experts)
+    }
+}
+
+/// One expert's tensors, ready for the quantized matmul.
+struct ExpertSlice {
+    let weight: MLXArray
+    let scales: MLXArray?
+    let biases: MLXArray?
+    let bytes: Int64
+}
+
+/// A memory-mapped safetensors file. Random access avoids read-ahead for the
+/// experts that are not routed to.
+final class WeightFile: @unchecked Sendable {
+    let url: URL
+    let size: Int64
+    private let descriptor: Int32
+    private var mapping: UnsafeRawPointer?
+
+    init(url: URL) throws {
+        self.url = url
+        descriptor = Darwin.open(url.path, O_RDONLY)
+        guard descriptor >= 0 else {
+            throw ExpertStorageError.unsupported("could not open \(url.lastPathComponent)")
+        }
+        var info = stat()
+        fstat(descriptor, &info)
+        size = Int64(info.st_size)
+    }
+
+    deinit {
+        if let mapping {
+            munmap(UnsafeMutableRawPointer(mutating: mapping), Int(size))
+        }
+        Darwin.close(descriptor)
+    }
+
+    func map() throws {
+        guard mapping == nil else { return }
+        guard let raw = mmap(nil, Int(size), PROT_READ, MAP_PRIVATE, descriptor, 0),
+            raw != UnsafeMutableRawPointer(bitPattern: -1)
+        else {
+            throw ExpertStorageError.unsupported("could not map \(url.lastPathComponent)")
+        }
+        madvise(raw, Int(size), MADV_RANDOM)
+        mapping = UnsafeRawPointer(raw)
+    }
+
+    func bytes(offset: Int64, length: Int64) -> Data {
+        Data(bytes: mapping!.advanced(by: Int(offset)), count: Int(length))
+    }
+
+    /// Parses the safetensors header without reading any tensor data.
+    func locations(file: Int) throws -> [String: TensorLocation] {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        guard let countData = try handle.read(upToCount: 8), countData.count == 8 else {
+            throw ExpertStorageError.unsupported("\(url.lastPathComponent) has no safetensors header")
+        }
+        let count = Int(countData.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) })
+        guard let headerData = try handle.read(upToCount: count), let header = try JSONSerialization.jsonObject(with: headerData) as? [String: [String: Any]] else {
+            throw ExpertStorageError.unsupported("\(url.lastPathComponent) has an unreadable header")
+        }
+        var tensors: [String: TensorLocation] = [:]
+        for (name, info) in header where name != "__metadata__" {
+            guard let dtype = Self.dtype(info["dtype"] as? String),
+                let shape = (info["shape"] as? [NSNumber])?.map(\.intValue),
+                let offsets = (info["data_offsets"] as? [NSNumber])?.map(\.intValue),
+                offsets.count == 2
+            else { continue }
+            tensors[name] = TensorLocation(
+                file: file, offset: Int64(count) + 8 + Int64(offsets[0]),
+                length: Int64(offsets[1] - offsets[0]), dtype: dtype, shape: shape)
+        }
+        return tensors
+    }
+
+    private static func dtype(_ name: String?) -> DType? {
+        switch name {
+        case "F16": .float16
+        case "BF16": .bfloat16
+        case "F32": .float32
+        case "U8": .uint8
+        case "U16": .uint16
+        case "U32": .uint32
+        case "I8": .int8
+        case "I16": .int16
+        case "I32": .int32
+        default: nil
+        }
+    }
+}
+
+/// Least-recently-used cache of expert tensors, bounded by bytes.
+final class ExpertCache: @unchecked Sendable {
+    private struct Entry {
+        let slice: ExpertSlice
+        var tick: UInt64
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+    private var budget: Int64
+    private var used: Int64 = 0
+    private var tick: UInt64 = 0
+
+    init(budget: Int64) {
+        self.budget = budget
+    }
+
+    func setBudget(_ bytes: Int64) {
+        lock.withLock {
+            budget = bytes
+            evictLocked()
+        }
+    }
+
+    func slice(forKey key: String) -> ExpertSlice? {
+        lock.withLock {
+            tick += 1
+            guard var entry = entries[key] else { return nil }
+            entry.tick = tick
+            entries[key] = entry
+            return entry.slice
+        }
+    }
+
+    func insert(_ slice: ExpertSlice, forKey key: String) {
+        lock.withLock {
+            guard entries[key] == nil else { return }
+            tick += 1
+            entries[key] = Entry(slice: slice, tick: tick)
+            used += slice.bytes
+            evictLocked()
+        }
+    }
+
+    func removeAll() {
+        lock.withLock {
+            entries.removeAll()
+            used = 0
+        }
+    }
+
+    private func evictLocked() {
+        while used > budget, let oldest = entries.min(by: { $0.value.tick < $1.value.tick }) {
+            used -= oldest.value.slice.bytes
+            entries.removeValue(forKey: oldest.key)
+        }
+    }
+}
+
+/// The experts of one chunk, stacked along the expert axis.
+struct LocalExperts {
+    let weights: MLXArray
+    let scales: MLXArray?
+    let biases: MLXArray?
+}
+
+/// Collects expert tensors from several threads; each index is written once.
+private final class SliceBox: @unchecked Sendable {
+    var data: [Data?]
+
+    init(count: Int) {
+        data = [Data?](repeating: nil, count: count)
+    }
+}
+
+/// The storage offload engine. Configure it before loading a model; the
+/// weight loader asks it to plan the offload and installs the storage-backed
+/// expert projections.
+public final class ExpertStorage: @unchecked Sendable {
+    public static let shared = ExpertStorage()
+
+    /// Memory kept free for the key/value cache and working buffers.
+    public static let reserveBytes: Int64 = 512 * 1024 * 1024
+
+    private let lock = NSLock()
+    private var mode: ExpertStorageMode = .automatic
+    private var cacheBytes: Int64 = 0
+    private var chunkBytes: Int64 = 256 * 1024 * 1024
+    private var plans: [ExpertProjectionPlan] = []
+    private var files: [WeightFile] = []
+    private let cache: ExpertCache
+    private var statusValue = ExpertStorageStatus.inactive
+
+    private init() {
+        cacheBytes = ExpertStorage.defaultCacheBytes()
+        cache = ExpertCache(budget: cacheBytes)
+    }
+
+    public var status: ExpertStorageStatus {
+        lock.withLock { statusValue }
+    }
+
+    var isActive: Bool {
+        lock.withLock { statusValue.active }
+    }
+
+    /// A quarter of the available memory, between 128 MB and 1 GB.
+    public static func defaultCacheBytes() -> Int64 {
+        let available = Int64(os_proc_available_memory())
+        return min(1024 * 1024 * 1024, max(128 * 1024 * 1024, available / 4))
+    }
+
+    public static var availableMemory: Int64 {
+        Int64(os_proc_available_memory())
+    }
+
+    /// Sets the policy for the next model load.
+    ///
+    /// - Parameters:
+    ///   - mode: when to offload
+    ///   - cacheBytes: budget of the in-memory expert cache (0: default)
+    ///   - chunkBytes: experts loaded at once while prefilling (0: default)
+    public func configure(mode: ExpertStorageMode, cacheBytes: Int64 = 0, chunkBytes: Int64 = 0) {
+        lock.withLock {
+            self.mode = mode
+            if cacheBytes > 0 { self.cacheBytes = cacheBytes }
+            if chunkBytes > 0 { self.chunkBytes = chunkBytes }
+        }
+    }
+
+    /// Releases the files and cached experts of the previous model.
+    public func release() {
+        lock.withLock {
+            plans = []
+            files = []
+            statusValue = .inactive
+            cache.removeAll()
+        }
+    }
+
+    /// Decides whether the model needs storage offload and plans it.
+    ///
+    /// Returns the namespaces of the expert tensors, which the loader must not
+    /// read. Throws when offload is needed but impossible.
+    func prepare(model: BaseLanguageModel, urls: [URL], quantizing: Bool) throws -> [String] {
+        try lock.withLock {
+            plans = []
+            files = []
+            statusValue = .inactive
+            cache.removeAll()
+
+            let modelBytes = urls.reduce(Int64(0)) { total, url in
+                total + Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            }
+            let available = ExpertStorage.availableMemory
+            let wanted: Bool
+            switch mode {
+            case .off: wanted = false
+            case .on: wanted = true
+            case .automatic: wanted = modelBytes > available - ExpertStorage.reserveBytes
+            }
+            guard wanted else { return [] }
+            guard !quantizing else {
+                throw ExpertStorageError.unsupported("quantizing the experts on load would read them all")
+            }
+
+            files = try urls.map { try WeightFile(url: $0) }
+            var tensors: [String: TensorLocation] = [:]
+            for (index, file) in files.enumerated() {
+                tensors.merge(try file.locations(file: index)) { _, new in new }
+            }
+
+            var planned: [ExpertProjectionPlan] = []
+            for (path, module) in model.leafModules().flattened() {
+                guard let linear = module as? SwitchLinear else { continue }
+                planned.append(try plan(path: path, linear: linear, tensors: tensors))
+            }
+            guard !planned.isEmpty else {
+                throw ExpertStorageError.unsupported("its experts are not routed through switch projections")
+            }
+            let coldBytes = planned.reduce(Int64(0)) { $0 + $1.bytesPerExpert * Int64($1.experts) }
+            let hotBytes = modelBytes - coldBytes
+            guard hotBytes + ExpertStorage.reserveBytes / 2 < available else {
+                throw ExpertStorageError.tooLarge(
+                    "the resident weights need \(hotBytes >> 20) MB but only \(available >> 20) MB are available")
+            }
+            for file in files {
+                try file.map()
+            }
+            plans = planned
+            cache.setBudget(min(cacheBytes, max(64 * 1024 * 1024, available - hotBytes - ExpertStorage.reserveBytes)))
+            statusValue = ExpertStorageStatus(
+                active: true, projections: planned.count, experts: planned[0].experts,
+                coldBytes: coldBytes, hotBytes: hotBytes, cacheBytes: cacheBytes)
+            return planned.map(\.path)
+        }
+    }
+
+    private func plan(path: String, linear: SwitchLinear, tensors: [String: TensorLocation]) throws -> ExpertProjectionPlan {
+        let experts = linear.numExperts
+        func stacked(_ name: String) -> TensorLocation? {
+            guard let location = tensors["\(path).\(name)"], location.shape.first == experts,
+                location.shape.count >= 2
+            else { return nil }
+            return location
+        }
+        guard let weight = stacked("weight") else {
+            throw ExpertStorageError.unsupported(
+                "its expert tensors are not stacked; convert it with mlx_lm.convert")
+        }
+        guard linear.bias == nil, tensors["\(path).bias"] == nil else {
+            throw ExpertStorageError.unsupported("its experts carry biases")
+        }
+        if linear is QuantizedSwitchLinear {
+            guard let scales = stacked("scales") else {
+                throw ExpertStorageError.unsupported("its expert scales are missing")
+            }
+            return ExpertProjectionPlan(
+                path: path, experts: experts, weight: weight, scales: scales, biases: stacked("biases"))
+        }
+        return ExpertProjectionPlan(path: path, experts: experts, weight: weight, scales: nil, biases: nil)
+    }
+
+    /// Applies the non-expert weights and installs the storage-backed expert
+    /// projections. The expert tensors were never read.
+    func apply(_ weights: [String: MLXArray], to model: BaseLanguageModel) throws {
+        let plans = lock.withLock { self.plans }
+        guard !plans.isEmpty else { return }
+        try model.update(
+            parameters: ModuleParameters.unflattened(weights), verify: [.noUnusedKeys, .shapeMismatch])
+        let byPath = Dictionary(uniqueKeysWithValues: plans.map { ($0.path, $0) })
+        let replacements: [(String, Module)] = model.leafModules().flattened().compactMap { path, module in
+            guard let plan = byPath[path] else { return nil }
+            if let quantized = module as? QuantizedSwitchLinear {
+                return (path, StorageQuantizedSwitchLinear(quantized, plan: plan, storage: self))
+            }
+            if let linear = module as? SwitchLinear {
+                return (path, StorageSwitchLinear(linear, plan: plan, storage: self))
+            }
+            return nil
+        }
+        model.update(modules: ModuleChildren.unflattened(replacements))
+    }
+
+    /// Maps every routed expert to its position in the order of first use.
+    static func routeSlots(_ ids: [UInt32], experts: Int) -> (order: [Int], slots: [Int]) {
+        var order: [Int] = []
+        var position = [Int](repeating: -1, count: experts)
+        var slots = [Int](repeating: 0, count: ids.count)
+        for (route, id) in ids.enumerated() {
+            let expert = min(experts - 1, Int(id))
+            if position[expert] < 0 {
+                position[expert] = order.count
+                order.append(expert)
+            }
+            slots[route] = position[expert]
+        }
+        return (order, slots)
+    }
+
+    /// Reads the experts of one chunk, from the cache or from storage, and
+    /// stacks them for the gather matmul. Appends zero experts so routes
+    /// outside the chunk contribute nothing.
+    func stacked(for experts: [Int], plan: ExpertProjectionPlan, padding: Int) -> LocalExperts {
+        let file = lock.withLock { files[plan.weight.file] }
+        var cached: [ExpertSlice?] = experts.map { cache.slice(forKey: key(plan, $0)) }
+        let box = SliceBox(count: experts.count * (plan.scales == nil ? 1 : 2) + (plan.biases == nil ? 0 : experts.count))
+        let reads = experts.indices.filter { cached[$0] == nil }
+        DispatchQueue.concurrentPerform(iterations: reads.count) { index in
+            let expert = experts[reads[index]]
+            let stride = plan.weight.length / Int64(plan.experts)
+            box.data[index] = file.bytes(
+                offset: plan.weight.offset + stride * Int64(expert), length: stride)
+            if let scales = plan.scales {
+                let stride = scales.length / Int64(plan.experts)
+                box.data[reads.count + index] = file.bytes(
+                    offset: scales.offset + stride * Int64(expert), length: stride)
+            }
+            if let biases = plan.biases {
+                let stride = biases.length / Int64(plan.experts)
+                box.data[2 * reads.count + index] = file.bytes(
+                    offset: biases.offset + stride * Int64(expert), length: stride)
+            }
+        }
+        for (index, expert) in reads.enumerated() {
+            let slice = ExpertSlice(
+                weight: MLXArray(box.data[index] ?? Data(), plan.expertShape, dtype: plan.weight.dtype),
+                scales: plan.scales.map {
+                    MLXArray(box.data[reads.count + index] ?? Data(), plan.scalesShape!, dtype: $0.dtype)
+                },
+                biases: plan.biases.map {
+                    MLXArray(box.data[2 * reads.count + index] ?? Data(), plan.biasesShape!, dtype: $0.dtype)
+                },
+                bytes: plan.bytesPerExpert)
+            cache.insert(slice, forKey: key(plan, expert))
+            cached[reads[index]] = slice
+        }
+        let found = cached.map { $0! }
+        var weights = found.map(\.weight)
+        var scales = found.compactMap(\.scales)
+        var biases = found.compactMap(\.biases)
+        if padding > 0 {
+            weights.append(contentsOf: repeatElement(
+                MLXArray.zeros(plan.expertShape, dtype: plan.weight.dtype), count: padding))
+            if plan.scales != nil {
+                scales.append(contentsOf: repeatElement(
+                    MLXArray.zeros(plan.scalesShape!, dtype: plan.scales!.dtype), count: padding))
+            }
+            if plan.biases != nil {
+                biases.append(contentsOf: repeatElement(
+                    MLXArray.zeros(plan.biasesShape!, dtype: plan.biases!.dtype), count: padding))
+            }
+        }
+        return LocalExperts(
+            weights: MLX.concatenated(weights),
+            scales: plan.scales == nil ? nil : MLX.concatenated(scales),
+            biases: plan.biases == nil ? nil : MLX.concatenated(biases))
+    }
+
+    func chunkCapacity(for plan: ExpertProjectionPlan) -> Int {
+        let budget = lock.withLock { chunkBytes }
+        return max(1, Int(budget / max(1, plan.bytesPerExpert)))
+    }
+
+    private func key(_ plan: ExpertProjectionPlan, _ expert: Int) -> String {
+        "\(plan.path).\(expert)"
+    }
+}
+
+/// An expert projection whose weights stay on storage.
+///
+/// The router output is evaluated to learn the experts of the current tokens;
+/// those experts are read and the quantized gather matmul runs over them
+/// alone. Routes are processed in chunks so a long prompt, which can touch
+/// every expert, never materializes more than one chunk at a time; routes
+/// outside a chunk use a zero expert and contribute nothing.
+public final class StorageQuantizedSwitchLinear: QuantizedSwitchLinear, @unchecked Sendable {
+    private let plan: ExpertProjectionPlan
+    private unowned let storage: ExpertStorage
+
+    init(_ other: QuantizedSwitchLinear, plan: ExpertProjectionPlan, storage: ExpertStorage) {
+        self.plan = plan
+        self.storage = storage
+        super.init(
+            inputDims: other.inputDims, outputDims: other.outputDims, numExperts: other.numExperts,
+            groupSize: other.groupSize, bits: other.bits, mode: other.mode,
+            weight: MLXArray.zeros([1, 1], dtype: .uint32),
+            scales: MLXArray.zeros([1, 1], dtype: other.scales.dtype),
+            biases: nil, bias: nil)
+    }
+
+    override public func callAsFunction(
+        _ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false
+    ) -> MLXArray {
+        let ids = indices.flattened().asType(.uint32).asArray(UInt32.self)
+        let (order, slots) = ExpertStorage.routeSlots(ids, experts: plan.experts)
+        let capacity = storage.chunkCapacity(for: plan)
+
+        var output: MLXArray?
+        var start = 0
+        while start < order.count {
+            let chunk = Array(order[start ..< min(order.count, start + capacity)])
+            let padding = start == 0 && chunk.count == order.count ? 0 : 1
+            let local = storage.stacked(for: chunk, plan: plan, padding: padding)
+            guard let scales = local.scales else {
+                fatalError("a quantized projection has no expert scales")
+            }
+            let routes = slots.map { slot in
+                UInt32(start <= slot && slot < start + chunk.count ? slot - start : chunk.count)
+            }
+            let result = MLX.gatherQuantizedMM(
+                x,
+                local.weights,
+                scales: scales,
+                biases: local.biases,
+                rhsIndices: MLXArray(routes).reshaped(indices.shape),
+                transpose: true,
+                groupSize: groupSize,
+                bits: bits,
+                mode: mode,
+                sortedIndices: false)
+            output = output.map { $0 + result } ?? result
+            start += chunk.count
+        }
+        return output ?? MLXArray()
+    }
+}
+
+/// The unquantized counterpart, for checkpoints that store experts in
+/// bfloat16 or float16.
+public final class StorageSwitchLinear: SwitchLinear, @unchecked Sendable {
+    private let plan: ExpertProjectionPlan
+    private unowned let storage: ExpertStorage
+
+    init(_ other: SwitchLinear, plan: ExpertProjectionPlan, storage: ExpertStorage) {
+        self.plan = plan
+        self.storage = storage
+        super.init(
+            inputDims: other.inputDims, outputDims: other.outputDims, numExperts: other.numExperts,
+            weight: MLXArray.zeros([1, 1], dtype: other.weight.dtype), bias: nil)
+    }
+
+    override public func callAsFunction(
+        _ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false
+    ) -> MLXArray {
+        let ids = indices.flattened().asType(.uint32).asArray(UInt32.self)
+        let (order, slots) = ExpertStorage.routeSlots(ids, experts: plan.experts)
+        let capacity = storage.chunkCapacity(for: plan)
+
+        var output: MLXArray?
+        var start = 0
+        while start < order.count {
+            let chunk = Array(order[start ..< min(order.count, start + capacity)])
+            let padding = start == 0 && chunk.count == order.count ? 0 : 1
+            let local = storage.stacked(for: chunk, plan: plan, padding: padding)
+            let routes = slots.map { slot in
+                UInt32(start <= slot && slot < start + chunk.count ? slot - start : chunk.count)
+            }
+            let result = MLX.gatherMM(
+                x, local.weights.swappedAxes(-1, -2),
+                rhsIndices: MLXArray(routes).reshaped(indices.shape),
+                sortedIndices: false)
+            output = output.map { $0 + result } ?? result
+            start += chunk.count
+        }
+        return output ?? MLXArray()
+    }
+}

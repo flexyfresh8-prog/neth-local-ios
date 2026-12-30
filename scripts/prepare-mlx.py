@@ -232,9 +232,98 @@ def write_manifest() -> None:
         manifest.write_text(content)
 
 
+# Storage offload: the engine itself lives in Packages/NethMLX/Storage and is
+# compiled as part of MLXLMCommon, next to the classes it extends. The weight
+# loader asks it to plan the offload before reading any tensor and applies the
+# non-expert weights itself when it engaged.
+STORAGE_SOURCE = PACKAGE / "Storage" / "ExpertStorage.swift"
+
+LOAD_NAMESPACES = """    let excludedNamespaces =
+        try prepareComponents(
+            of: model, urls: weightURLs, excluded: excludedComponents,
+            loading: componentLoading, perLayerQuantization: perLayerQuantization)
+        + model.excludedCheckpointNamespaces
+"""
+
+LOAD_NAMESPACES_PATCHED = """    let storageNamespaces = try ExpertStorage.shared.prepare(
+        model: model, urls: weightURLs, quantizing: perLayerQuantization != nil)
+    let excludedNamespaces =
+        try prepareComponents(
+            of: model, urls: weightURLs, excluded: excludedComponents,
+            loading: componentLoading, perLayerQuantization: perLayerQuantization)
+        + model.excludedCheckpointNamespaces
+        + storageNamespaces
+"""
+
+LOAD_APPLY = """        checkpoint = try model.prepareCheckpoint(checkpoint)
+        try applyCheckpoint(checkpoint, to: model)
+"""
+
+LOAD_APPLY_PATCHED = """        checkpoint = try model.prepareCheckpoint(checkpoint)
+        if ExpertStorage.shared.isActive {
+            // Storage offload left the expert tensors unread: apply the rest
+            // and install the storage-backed expert projections.
+            try ExpertStorage.shared.apply(checkpoint.weights, to: model)
+        } else {
+            try applyCheckpoint(checkpoint, to: model)
+        }
+"""
+
+SWITCH_CALL = """    override open func callAsFunction(
+        _ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false
+    ) -> MLXArray {
+        var result = MLX.gatherQuantizedMM(
+"""
+
+SWITCH_INIT = """    /// Builds the projection around tensors that are already quantized.
+    ///
+    /// Storage-backed subclasses use it to supply placeholders for the
+    /// tensors they read on demand.
+    public init(
+        inputDims: Int, outputDims: Int, numExperts: Int,
+        groupSize: Int, bits: Int, mode: QuantizationMode,
+        weight: MLXArray, scales: MLXArray, biases: MLXArray?, bias: MLXArray?
+    ) {
+        self.groupSize = groupSize
+        self.bits = bits
+        self.mode = mode
+        self._scales.wrappedValue = scales
+        self._biases.wrappedValue = biases
+        super.init(
+            inputDims: inputDims, outputDims: outputDims, numExperts: numExperts,
+            weight: weight, bias: bias)
+    }
+
+"""
+
+
+def apply_storage_offload() -> None:
+    common = PACKAGE / "Vendor" / "MLXLMCommon"
+    if not common.is_dir():
+        return
+    target = common / "ExpertStorage.swift"
+    source = STORAGE_SOURCE.read_text()
+    if not target.is_file() or target.read_text() != source:
+        target.write_text(source)
+
+    def patch(name: str, anchor: str, replacement: str) -> None:
+        path = common / name
+        text = path.read_text()
+        if replacement in text:
+            return
+        if text.count(anchor) != 1:
+            raise SystemExit(f"{name}: the storage offload patch does not apply")
+        path.write_text(text.replace(anchor, replacement))
+
+    patch("Load.swift", LOAD_NAMESPACES, LOAD_NAMESPACES_PATCHED)
+    patch("Load.swift", LOAD_APPLY, LOAD_APPLY_PATCHED)
+    patch("SwitchLayers.swift", SWITCH_CALL, SWITCH_INIT + SWITCH_CALL)
+
+
 def prepare():
     prepare_frameworks()
     prepare_libraries()
+    apply_storage_offload()
     write_manifest()
     return PACKAGE
 

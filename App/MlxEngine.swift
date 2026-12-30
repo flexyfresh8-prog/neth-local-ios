@@ -1,6 +1,30 @@
 import Foundation
 import NethMLX
 
+// When the MLX engine keeps the routed experts of a mixture-of-experts model
+// on storage and reads back only the experts each token uses.
+enum MlxStorageChoice: String, CaseIterable, Identifiable, Sendable {
+    case automatic, on, off
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .automatic: "Automatic"
+        case .on: "Always"
+        case .off: "Off"
+        }
+    }
+
+    var mode: MlxStorageMode {
+        switch self {
+        case .automatic: .automatic
+        case .on: .on
+        case .off: .off
+        }
+    }
+}
+
 // The MLX counterpart of LocalEngine: loads MLX-format models (a folder with
 // config.json and safetensors weights) and streams replies through Metal.
 // Checkpoints, shared Windows compute, vision and grammar tools stay with the
@@ -32,7 +56,8 @@ final class MlxLocalEngine: @unchecked Sendable {
                     if self.loadedURL != model.url {
                         self.runtime.unload()
                         continuation.yield(.loading("MLX"))
-                        let summary = try await self.runtime.load(directory: model.url)
+                        let summary = try await self.runtime.load(
+                            directory: model.url, storage: settings.mlxStorage.mode)
                         self.loadedURL = model.url
                         continuation.yield(.ready(self.profile(summary: summary, settings: settings)))
                     } else if let summary = self.runtime.loadedSummary() {
@@ -105,7 +130,13 @@ final class MlxLocalEngine: @unchecked Sendable {
     }
 
     private func profile(summary: MlxModelSummary, settings: EngineSettings) -> RuntimeProfile {
-        RuntimeProfile(backend: "MLX", context: min(settings.context, summary.contextLength), cache: "GPU")
+        let storage = summary.storage
+        return RuntimeProfile(
+            backend: storage.active ? "MLX Storage" : "MLX",
+            context: min(settings.context, summary.contextLength),
+            cache: storage.active
+                ? "Disk · \(storage.experts) experts"
+                : "GPU")
     }
 
     private static func role(_ role: ChatMessage.Role) -> MlxRole {

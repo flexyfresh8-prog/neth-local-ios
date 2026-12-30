@@ -9,6 +9,7 @@ struct ModelPanel: View {
     @Binding var context: Int
     @Binding var cpuOnly: Bool
     @Binding var engine: LocalEngineChoice
+    @Binding var mlxStorage: MlxStorageChoice
     @Binding var thinking: Bool
     @Binding var cache: CachePrecision
     @Binding var compactHistory: Bool
@@ -165,6 +166,13 @@ struct ModelPanel: View {
                     .tint(NethPalette.muted)
                 Toggle("Thinking mode", isOn: $thinking)
                     .tint(NethPalette.muted)
+                if engine != .llama {
+                    Picker("MLX storage offload", selection: $mlxStorage) {
+                        ForEach(MlxStorageChoice.allCases) { choice in
+                            Text(choice.title).tag(choice)
+                        }
+                    }
+                }
                 if engine != .mlx {
                     Toggle("CPU only", isOn: $cpuOnly)
                         .tint(NethPalette.muted)
