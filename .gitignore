@@ -12,3 +12,6 @@ tests/bench-server.log
 Packages/NethMLX/Vendor/
 Packages/NethMLX/Package.swift
 Packages/NethMLX/.build/
+
+# crash dumps of local test runs
+core
