@@ -523,9 +523,21 @@ public final class ExpertStorage: @unchecked Sendable {
 
     /// Applies the non-expert weights and installs the storage-backed expert
     /// projections. The expert tensors were never read.
-    func apply(_ weights: [String: MLXArray], to model: BaseLanguageModel) throws {
+    func apply(
+        _ weights: [String: MLXArray], quantization: BaseConfiguration.PerLayerQuantization?,
+        to model: BaseLanguageModel
+    ) throws {
         let plans = lock.withLock { self.plans }
         guard !plans.isEmpty else { return }
+        // Convert the resident layers the checkpoint quantized, exactly as the
+        // regular loader does. The expert projections have no scales in
+        // `weights`, so they stay untouched until replaced below.
+        if let quantization {
+            MLXNN.quantize(model: model) { path, _ in
+                guard weights["\(path).scales"] != nil else { return nil }
+                return quantization.quantization(layer: path)?.asTuple
+            }
+        }
         try model.update(
             parameters: ModuleParameters.unflattened(weights), verify: [.noUnusedKeys, .shapeMismatch])
         let byPath = Dictionary(uniqueKeysWithValues: plans.map { ($0.path, $0) })

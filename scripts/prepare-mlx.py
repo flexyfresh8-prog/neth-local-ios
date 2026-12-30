@@ -263,7 +263,8 @@ LOAD_APPLY_PATCHED = """        checkpoint = try model.prepareCheckpoint(checkpo
         if ExpertStorage.shared.isActive {
             // Storage offload left the expert tensors unread: apply the rest
             // and install the storage-backed expert projections.
-            try ExpertStorage.shared.apply(checkpoint.weights, to: model)
+            try ExpertStorage.shared.apply(
+                checkpoint.weights, quantization: checkpoint.perLayerQuantization, to: model)
         } else {
             try applyCheckpoint(checkpoint, to: model)
         }
