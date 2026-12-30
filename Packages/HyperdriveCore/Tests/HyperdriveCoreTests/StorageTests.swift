@@ -205,6 +205,43 @@ final class StorageTests: XCTestCase {
         XCTAssertTrue(detail.contains("up_proj.weight"), detail)
     }
 
+    func testConcurrentReadsOfDifferentTensorsHashCorrectly() throws {
+        // A lazy loader evaluates every tensor on its own I/O thread: the
+        // segments of one expert are read at once, out of order.
+        let fixture = fixture { Fixtures.block(experts: 4, hidden: 64, intermediate: 32, bits: 4) }
+        let store = try fixture.store()
+        let plan = try plan(store, experts: 4, hidden: 64, intermediate: 32)
+        let unit = ExpertUnit(group: 0, expert: 3)
+        let virtual = store.virtualFile(plan.unitTensors(unit), checksums: true)
+        let expected = try ExpertChecksums.build(store, plan)
+        let group = DispatchGroup()
+        for index in virtual.segments.indices.reversed() {
+            group.enter()
+            DispatchQueue.global().async {
+                let segment = virtual.segments[index]
+                _ = try? self.read(virtual, virtual.dataStart + segment.start, Int(segment.length))
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        for index in virtual.segments.indices {
+            XCTAssertEqual(virtual.digest(of: index), expected.digest(unit, virtual.segments[index].name))
+        }
+        // Reading part of a tensor that was never read from its start leaves
+        // it unverifiable rather than wrongly verified.
+        let partial = store.virtualFile(plan.unitTensors(unit), checksums: true)
+        let last = partial.segments[partial.segments.count - 1]
+        _ = try read(partial, partial.dataStart + last.start + 16, 16)
+        XCTAssertNil(partial.digest(of: partial.segments.count - 1))
+        // A tensor read twice from its start verifies both times.
+        let twice = store.virtualFile(plan.unitTensors(unit), checksums: true)
+        let first = twice.segments[0]
+        _ = try read(twice, twice.dataStart + first.start, Int(first.length))
+        XCTAssertEqual(twice.digest(of: 0), expected.digest(unit, first.name))
+        _ = try read(twice, twice.dataStart + first.start, Int(first.length))
+        XCTAssertEqual(twice.digest(of: 0), expected.digest(unit, first.name))
+    }
+
     func testChecksumIndexDetectsAModifiedExpert() throws {
         let fixture = fixture { Fixtures.block(experts: 4, hidden: 64, intermediate: 32, bits: 4) }
         let store = try fixture.store()

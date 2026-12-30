@@ -290,6 +290,11 @@ public final class VirtualSafetensors {
     public let segments: [Segment]
     private let files: [FileBytes]
     private let checksums: Bool
+    /// Guards the checksum state below: a lazy loader evaluates the tensors
+    /// from several I/O threads at once. Each tensor is read by exactly one
+    /// reader, so its bytes arrive in order; a segment read out of order
+    /// (repeated or partial reads) has no digest instead of a wrong one.
+    private let lock = NSLock()
     private var hashers: [XXHash64?]
     private var digests: [UInt64?]
     private var copied: [Int64]
@@ -371,6 +376,11 @@ public final class VirtualSafetensors {
             let file = files[segment.range.file]
             var done = 0
             let destination = buffer + written
+            var hasher = beginSegment(index, at: within)
+            var completed = false
+            defer {
+                if !completed { abandonSegment(index) }
+            }
             while done < Int(count) {
                 let got = try file.read(
                     into: destination + done, count: Int(count) - done, offset: segment.range.offset + within + Int64(done))
@@ -379,13 +389,14 @@ public final class VirtualSafetensors {
                         "\(file.name) ends at \(segment.range.offset + within + Int64(done) + Int64(got)) "
                             + "while reading \(segment.name)")
                 }
+                if var active = hasher {
+                    active.update(destination + done, count: got)
+                    hasher = active
+                }
                 done += got
             }
-            if checksums, var hasher = hashers[index] {
-                hasher.update(destination, count: Int(count))
-                hashers[index] = hasher
-            }
-            copied[index] += count
+            endSegment(index, hasher: hasher, length: Int64(count))
+            completed = true
             position += count
             remaining -= Int(count)
             written += Int(count)
@@ -393,10 +404,52 @@ public final class VirtualSafetensors {
         return written
     }
 
+    /// Starts hashing a segment only when the read continues its verified
+    /// prefix. A full re-read of a finished segment verifies it again.
+    private func beginSegment(_ index: Int, at offset: Int64) -> XXHash64? {
+        guard checksums else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        if offset == 0, copied[index] == segments[index].length {
+            hashers[index] = XXHash64()
+            copied[index] = 0
+            digests[index] = nil
+        }
+        guard offset == copied[index] else {
+            hashers[index] = nil
+            digests[index] = nil
+            return nil
+        }
+        return hashers[index]
+    }
+
+    private func endSegment(_ index: Int, hasher: XXHash64?, length: Int64) {
+        guard checksums else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        if let hasher {
+            hashers[index] = hasher
+            copied[index] += length
+        }
+    }
+
+    /// A read that failed half-way leaves the prefix unverifiable.
+    private func abandonSegment(_ index: Int) {
+        guard checksums else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        hashers[index] = nil
+        digests[index] = nil
+    }
+
     /// The xxHash64 of a segment once all of its bytes passed through
-    /// `copy`; nil until then or without checksums.
+    /// `copy` in order; nil until then, without checksums, or after a read
+    /// that skipped or repeated bytes.
     public func digest(of index: Int) -> UInt64? {
-        guard checksums, index < segments.count, copied[index] == segments[index].length else { return nil }
+        guard checksums, index < segments.count else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard copied[index] == segments[index].length else { return nil }
         if let digest = digests[index] { return digest }
         guard var hasher = hashers[index] else { return nil }
         let digest = hasher.finalize()
