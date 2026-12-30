@@ -347,9 +347,6 @@ public final class ExpertStorage: @unchecked Sendable {
             case .automatic: wanted = modelBytes > available - ExpertStorage.reserveBytes
             }
             guard wanted else { return [] }
-            guard !quantizing else {
-                throw ExpertStorageError.unsupported("quantizing the experts on load would read them all")
-            }
 
             files = try urls.map { try WeightFile(url: $0) }
             var tensors: [String: TensorLocation] = [:]
@@ -360,7 +357,7 @@ public final class ExpertStorage: @unchecked Sendable {
             var planned: [ExpertProjectionPlan] = []
             for (path, module) in model.leafModules().flattened() {
                 guard let linear = module as? SwitchLinear else { continue }
-                planned.append(try plan(path: path, linear: linear, tensors: tensors))
+                planned.append(try plan(path: path, linear: linear, tensors: tensors, quantizing: quantizing))
             }
             guard !planned.isEmpty else {
                 throw ExpertStorageError.unsupported("its experts are not routed through switch projections")
@@ -383,7 +380,9 @@ public final class ExpertStorage: @unchecked Sendable {
         }
     }
 
-    private func plan(path: String, linear: SwitchLinear, tensors: [String: TensorLocation]) throws -> ExpertProjectionPlan {
+    private func plan(
+        path: String, linear: SwitchLinear, tensors: [String: TensorLocation], quantizing: Bool
+    ) throws -> ExpertProjectionPlan {
         let experts = linear.numExperts
         func stacked(_ name: String) -> TensorLocation? {
             guard let location = tensors["\(path).\(name)"], location.shape.first == experts,
@@ -404,6 +403,10 @@ public final class ExpertStorage: @unchecked Sendable {
             }
             return ExpertProjectionPlan(
                 path: path, experts: experts, weight: weight, scales: scales, biases: stacked("biases"))
+        }
+        // Quantizing unquantized experts on load would read them all.
+        guard !quantizing else {
+            throw ExpertStorageError.unsupported("its experts would be quantized while loading")
         }
         return ExpertProjectionPlan(path: path, experts: experts, weight: weight, scales: nil, biases: nil)
     }
