@@ -440,7 +440,7 @@ public final class ExpertStorage: @unchecked Sendable {
         // Candidates read "<container>.<projection>", e.g. "experts.gate_proj".
         let candidates = perExpert[parent] ?? []
         func candidate(_ projection: String) -> String? {
-            candidates.first { $0.split(separator: ".").last == projection }
+            candidates.first { $0.split(separator: ".").last.map(String.init) == projection }
         }
         var match = candidate(projection)
         if match == nil && candidate("w1") != nil && candidate("w2") != nil && candidate("w3") != nil {
