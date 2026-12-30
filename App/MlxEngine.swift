@@ -56,8 +56,11 @@ final class MlxLocalEngine: @unchecked Sendable {
                     if self.loadedURL != model.url {
                         self.runtime.unload()
                         continuation.yield(.loading("MLX"))
+                        var options = MlxHyperdriveOptions()
+                        options.prefetch = settings.mlxPrefetch
+                        options.verifyChecksums = settings.mlxVerify
                         let summary = try await self.runtime.load(
-                            directory: model.url, storage: settings.mlxStorage.mode)
+                            directory: model.url, storage: settings.mlxStorage.mode, options: options)
                         self.loadedURL = model.url
                         continuation.yield(.ready(self.profile(summary: summary, settings: settings)))
                     } else if let summary = self.runtime.loadedSummary() {
@@ -131,12 +134,22 @@ final class MlxLocalEngine: @unchecked Sendable {
 
     private func profile(summary: MlxModelSummary, settings: EngineSettings) -> RuntimeProfile {
         let storage = summary.storage
+        let cache: String
+        if storage.active {
+            var detail = "Hyperdrive · \(storage.experts) experts"
+            if storage.prefetch { detail += " · prefetch" }
+            if let stats = self.runtime.hyperdriveStats(), stats.hits + stats.misses > 0 {
+                detail += String(
+                    format: " · %.0f%% cache", stats.hitRate * 100)
+            }
+            cache = detail
+        } else {
+            cache = "GPU"
+        }
         return RuntimeProfile(
-            backend: storage.active ? "MLX Storage" : "MLX",
+            backend: storage.active ? "MLX Hyperdrive" : "MLX",
             context: min(settings.context, summary.contextLength),
-            cache: storage.active
-                ? "Disk · \(storage.experts) experts"
-                : "GPU")
+            cache: cache)
     }
 
     private static func role(_ role: ChatMessage.Role) -> MlxRole {

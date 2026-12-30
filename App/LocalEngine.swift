@@ -14,6 +14,10 @@ struct EngineSettings: Equatable, Sendable {
     // Routed experts of a mixture-of-experts MLX model stay on storage when
     // it does not fit in memory (Automatic), always, or never.
     var mlxStorage: MlxStorageChoice = .automatic
+    // Hyperdrive: read ahead the experts the next passes are likely to use,
+    // and verify every expert against per-tensor checksums.
+    var mlxPrefetch = true
+    var mlxVerify = false
 }
 
 struct RuntimeProfile: Equatable, Sendable {

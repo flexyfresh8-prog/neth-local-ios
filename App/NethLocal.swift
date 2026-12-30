@@ -45,6 +45,8 @@ private struct ChatScreen: View {
     @AppStorage("quattroEnabled") private var quattro = false
     @AppStorage("localEngine") private var localEngine = LocalEngineChoice.automatic
     @AppStorage("mlxStorage") private var mlxStorage = MlxStorageChoice.automatic
+    @AppStorage("mlxPrefetch") private var mlxPrefetch = true
+    @AppStorage("mlxVerify") private var mlxVerify = false
     @Environment(\.scenePhase) private var scene
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -126,7 +128,8 @@ private struct ChatScreen: View {
                 .presentationDetents([.large])
             case .models:
                 ModelPanel(models: models, windows: windows, cloud: cloud, context: $context, cpuOnly: $cpuOnly,
-                           engine: $localEngine, mlxStorage: $mlxStorage, thinking: $thinking, cache: $cache,
+                           engine: $localEngine, mlxStorage: $mlxStorage, mlxPrefetch: $mlxPrefetch,
+                           mlxVerify: $mlxVerify, thinking: $thinking, cache: $cache,
                            compactHistory: $compactHistory,
                            promptCache: $promptCache, active: chat.profile, metrics: chat.promptMetrics,
                            checkpointNotice: chat.checkpointNotice, inferenceBusy: busy,
@@ -927,14 +930,16 @@ private struct ChatScreen: View {
             return EngineSettings(model: Self.cloudModel, projector: nil, context: compute.context, cpuOnly: false,
                                   thinking: thinking, cache: cache, compactHistory: compactHistory,
                                   promptCache: promptCache, windows: nil, cloud: compute,
-                                  mlxStorage: mlxStorage)
+                                  mlxStorage: mlxStorage, mlxPrefetch: mlxPrefetch,
+                              mlxVerify: mlxVerify)
         }
         guard let model = effectiveModel else { return nil }
         return EngineSettings(model: model, projector: canAttach ? models.projector : nil,
                               context: context, cpuOnly: cpuOnly, thinking: thinking,
                               cache: cache, compactHistory: compactHistory, promptCache: promptCache,
                               windows: model.isPreset ? windows.compute : nil, cloud: nil,
-                              mlxStorage: mlxStorage)
+                              mlxStorage: mlxStorage, mlxPrefetch: mlxPrefetch,
+                              mlxVerify: mlxVerify)
     }
 
     private static let cloudModel = InstalledModel(

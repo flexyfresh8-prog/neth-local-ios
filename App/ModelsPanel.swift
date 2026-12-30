@@ -10,6 +10,8 @@ struct ModelPanel: View {
     @Binding var cpuOnly: Bool
     @Binding var engine: LocalEngineChoice
     @Binding var mlxStorage: MlxStorageChoice
+    @Binding var mlxPrefetch: Bool
+    @Binding var mlxVerify: Bool
     @Binding var thinking: Bool
     @Binding var cache: CachePrecision
     @Binding var compactHistory: Bool
@@ -172,6 +174,12 @@ struct ModelPanel: View {
                             Text(choice.title).tag(choice)
                         }
                     }
+                    if mlxStorage != .off {
+                        Toggle("Prefetch likely experts", isOn: $mlxPrefetch)
+                            .tint(NethPalette.muted)
+                        Toggle("Verify expert checksums", isOn: $mlxVerify)
+                            .tint(NethPalette.muted)
+                    }
                 }
                 if engine != .mlx {
                     Toggle("CPU only", isOn: $cpuOnly)
@@ -181,7 +189,7 @@ struct ModelPanel: View {
                     LabeledContent("Active context", value: active.detail)
                 }
             } header: { Text("Inference") } footer: {
-                Text("Automatic runs GGUF files on llama.cpp and MLX folders on MLX. MLX uses the GPU through Metal; storage offloading and shared Windows compute stay with llama.cpp.")
+                Text("Automatic runs GGUF files on llama.cpp and MLX folders on MLX. MLX uses the GPU through Metal. A mixture-of-experts MLX model larger than memory keeps its experts on storage (Hyperdrive): a segmented cache, predictive prefetch and one matmul per routed expert. Verify checksums indexes the experts once, then checks every read.")
                 Text("Q4 and Q8 compress the bundled Qwen model’s active attention cache. iPadOS memory can reduce the actual context. Older chat excerpts are stored on disk.")
                 if available > 0 {
                     Text("iPadOS reports \(LocalModels.size(available)) of additional memory available to this app.")

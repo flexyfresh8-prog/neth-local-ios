@@ -1,12 +1,14 @@
 # Dependency manifest
 
-## iPad app (Neth Local 3.10.0)
+## iPad app (Neth Local 3.12.0)
 
 | Component | Version / pin | Source |
 | --- | --- | --- |
 | llama.cpp (iOS device framework) | pinned by `scripts/prepare-engine.py` (upstream commit + `llama-qwen-split.patch` + `llama-storage-offload.patch`) | built from source in `scripts/build-ipa.sh` |
 | MLX core (Cmlx framework + MLX/MLXNN/MLXOptimizers sources) | mlx-swift 0.33.1, SHA-256 pinned by `scripts/prepare-mlx.py` (prebuilt Cmlx with Metal kernels; Swift layer vendored) | ml-explore/mlx-swift GitHub release + sources |
 | mlx-swift-lm (MLXLLM, MLXLMCommon) | 3.33.0 tarball, SHA-256 pinned, vendored by `scripts/prepare-mlx.py` | ml-explore/mlx-swift-lm |
+| HyperdriveCore (storage-backed expert engine, Neth Local 3.12.0) | local package `Packages/HyperdriveCore`, no dependencies; compiled into MLXLMCommon through `scripts/prepare-mlx.py` | this repository |
+| MLX for the Linux glue check | mlx-swift 0.33.1 tarball with its mlx (`cfc675e9`) and mlx-c (`663004b7`) submodules, built from source by `scripts/check-glue-linux.sh` | ml-explore/mlx-swift |
 | swift-transformers (Tokenizers, Hub, Jinja) | 1.4.0 via Swift Package Manager | huggingface/swift-transformers |
 | HauhauCS Qwen3.5 4B Uncensored Q4_K_M | pinned revision, SHA-256 checked | Hugging Face |
 | Qwen vision projector (optional) | pinned revision, SHA-256 checked | Hugging Face |
