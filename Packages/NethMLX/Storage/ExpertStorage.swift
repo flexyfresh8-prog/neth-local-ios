@@ -409,21 +409,21 @@ public final class ExpertStorage: @unchecked Sendable {
         let components = path.split(separator: ".").map(String.init)
         let projection = components.last ?? path
         let parent = components.dropLast(2).joined(separator: ".")
-        let quantized = linear is QuantizedSwitchLinear
+        let quantizedLayer = linear as? QuantizedSwitchLinear
         guard linear.bias == nil, tensors["\(path).bias"] == nil else {
             throw ExpertStorageError.unsupported("its experts carry biases")
         }
         // The module declares the shape of one expert's tensors.
         let weightShape = Array(linear.weight.shape.dropFirst())
-        let scalesShape = quantized ? Array(linear.scales.shape.dropFirst()) : nil
+        let scalesShape = quantizedLayer.map { Array($0.scales.shape.dropFirst()) }
 
         // Stacked layout: the projection's own tensors hold every expert.
         if let weight = tensors["\(path).weight"], weight.shape.first == experts,
             weight.shape.count == weightShape.count + 1
         {
-            let scales = quantized ? tensors["\(path).scales"] : nil
+            let scales = quantizedLayer != nil ? tensors["\(path).scales"] : nil
             let biases = tensors["\(path).biases"]
-            if !quantized || scales != nil {
+            if quantizedLayer == nil || scales != nil {
                 return ExpertProjectionPlan(
                     path: path, namespace: path, experts: experts,
                     tensors: (0 ..< experts).map { index in
@@ -458,13 +458,13 @@ public final class ExpertStorage: @unchecked Sendable {
             }
             let scales = tensors[base + "scales"]
             let biases = tensors[base + "biases"]
-            if quantized ? scales == nil || scales!.shape != scalesShape : scales != nil {
+            if quantizedLayer != nil ? scales == nil || scales!.shape != scalesShape : scales != nil {
                 throw ExpertStorageError.unsupported("the expert scales of \(path) do not match")
             }
             slots.append(ExpertTensors(weight: weight, scales: scales, biases: biases))
         }
         // Quantizing unquantized experts on load would read them all.
-        guard !quantizing || quantized else {
+        guard !quantizing || quantizedLayer != nil else {
             throw ExpertStorageError.unsupported("its experts would be quantized while loading")
         }
         return ExpertProjectionPlan(
