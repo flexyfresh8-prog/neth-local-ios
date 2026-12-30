@@ -624,10 +624,12 @@ public final class ExpertStorage: @unchecked Sendable {
                     MLXArray.zeros(plan.biasesShape!, dtype: plan.tensors[0].biases!.dtype), count: padding))
             }
         }
+        // The gather matmul indexes the expert axis, so the slices are
+        // stacked along a new leading axis, never concatenated.
         return LocalExperts(
-            weights: MLX.concatenated(weights),
-            scales: plan.tensors[0].scales == nil ? nil : MLX.concatenated(scales),
-            biases: plan.tensors[0].biases == nil ? nil : MLX.concatenated(biases))
+            weights: MLX.stacked(weights),
+            scales: plan.tensors[0].scales == nil ? nil : MLX.stacked(scales),
+            biases: plan.tensors[0].biases == nil ? nil : MLX.stacked(biases))
     }
 
     func chunkCapacity(for plan: ExpertProjectionPlan) -> Int {
