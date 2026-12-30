@@ -123,7 +123,7 @@ GPU idle could not be measured: MLX exposes no GPU busy counter without Metal pe
 | Suite | Where | Count | Status |
 | --- | --- | --- | --- |
 | `HyperdriveCoreTests` — planner/bias/quantization inference, every I/O backend, virtual file, truncation, checksum index (incl. concurrent reads), cache LRU/admission/eviction/pins, predictor, prefetch queue (dedup, cancel), memory budget, engine (demand joins, failure, prefetch, decode/prefill steps) | Linux (Swift 6.2.3), macOS | 77 | all pass |
-| `GlueTests` (Linux, real MLX CPU backend): stacked/per-expert × affine/mxfp4/bf16 × decode/batch/prefill equality with resident modules, zero-bias, truncation, checksum verification and corruption detection, NaN failure path | `scripts/check-glue-linux.sh` | 9 | all pass |
+| `GlueTests` (Linux, real MLX CPU backend): stacked/per-expert × affine/mxfp4/bf16 × decode/batch/prefill equality with resident modules, zero-bias, truncation, checksum verification and corruption detection, NaN failure path | `scripts/check-glue-linux.sh` | 9 | all pass; the glue also compiles in Swift 6 language mode, as MLXLMCommon does |
 | Mac CI (`unsigned-ipa.yml`): dense Qwen3-0.6B generation, OLMoE-1B-7B-4bit resident-vs-storage equality, GPT-OSS fixtures (mxfp4 + affine, `MLX_CHECK_VERIFY=1`, all configurations), benchmarks | xcode-27 runner | — | pending (not yet run on this branch) |
 | Linux CI: `swift test` of HyperdriveCore | ubuntu-latest | 77 | pending |
 
