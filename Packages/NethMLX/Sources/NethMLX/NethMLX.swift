@@ -245,11 +245,12 @@ public final class MlxEngine: @unchecked Sendable {
                 active: true, projections: offload.projections, experts: offload.experts,
                 coldBytes: offload.coldBytes, hotBytes: offload.hotBytes, cacheBytes: offload.cacheBytes)
         }
+        let summary = resolved
         state.withLock {
             $0.container = loaded
-            $0.summary = resolved
+            $0.summary = summary
         }
-        return resolved
+        return summary
     }
 
     public func stream(history: [MlxMessage], instructions: String?, options: MlxGenerationOptions)
