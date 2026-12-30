@@ -437,19 +437,22 @@ public final class ExpertStorage: @unchecked Sendable {
 
         // Per-expert layout: one tensor per expert under the parent module,
         // named after the checkpoint's own projection names.
+        // Candidates read "<container>.<projection>", e.g. "experts.gate_proj".
         let candidates = perExpert[parent] ?? []
-        let name: String?
-        if candidates.contains(projection) {
-            name = projection
-        } else if candidates.contains("w1") && candidates.contains("w2") && candidates.contains("w3") {
-            // Mixtral-style checkpoints name the projections w1, w2 and w3.
-            name = ["gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"][projection]
-        } else {
-            name = nil
+        func candidate(_ projection: String) -> String? {
+            candidates.first { $0.split(separator: ".").last == projection }
         }
-        guard let name, let container = candidates.contains(name) ? perExpertContainer(parent, name, tensors) : nil else {
+        var match = candidate(projection)
+        if match == nil && candidate("w1") != nil && candidate("w2") != nil && candidate("w3") != nil {
+            // Mixtral-style checkpoints name the projections w1, w2 and w3.
+            match = ["gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"][projection].flatMap(candidate)
+        }
+        guard let match else {
             throw ExpertStorageError.unsupported("its expert tensors use unknown names")
         }
+        let parts = match.split(separator: ".").map(String.init)
+        let container = parts.dropLast().joined(separator: ".")
+        let name = parts.last ?? match
         var slots: [ExpertTensors] = []
         for index in 0 ..< experts {
             let base = "\(parent).\(container).\(index).\(name)."
@@ -471,27 +474,18 @@ public final class ExpertStorage: @unchecked Sendable {
             path: path, namespace: "\(parent).\(container)", experts: experts, tensors: slots)
     }
 
-    /// The checkpoint directory that holds the experts named `name`.
-    private func perExpertContainer(_ parent: String, _ name: String, _ tensors: [String: TensorLocation]) -> String? {
-        let prefix = "\(parent)."
-        for key in tensors.keys where key.hasPrefix(prefix) && key.hasSuffix(".0.\(name).weight") {
-            let container = key.dropFirst(prefix.count).dropLast(".0.\(name).weight".count)
-            if !container.isEmpty { return String(container) }
-        }
-        return nil
-    }
-
     /// Expert projections found under each parent module in a per-expert
-    /// layout: `model.layers.0.mlp` -> {"gate_proj", "up_proj", ...}.
+    /// layout: `model.layers.0.mlp` -> {"experts.gate_proj", "experts.up_proj", ...}.
     private static func perExpertProjections(_ tensors: [String: TensorLocation]) -> [String: Set<String>] {
         var result: [String: Set<String>] = [:]
         for key in tensors.keys {
             let parts = key.split(separator: ".").map(String.init)
             // parent.container.0.projection.weight
-            guard parts.count >= 4, parts[parts.count - 3] == "0", parts[parts.count - 1] == "weight" else {
+            guard parts.count >= 5, parts[parts.count - 3] == "0", parts[parts.count - 1] == "weight" else {
                 continue
             }
-            result[parts.dropLast(3).joined(separator: "."), default: []].insert(parts[parts.count - 2])
+            result[parts.dropLast(4).joined(separator: "."), default: []].insert(
+                "\(parts[parts.count - 4]).\(parts[parts.count - 2])")
         }
         return result
     }
