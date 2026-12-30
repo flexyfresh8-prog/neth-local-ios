@@ -88,6 +88,9 @@ struct ExpertProjectionPlan: Sendable {
     let namespace: String
     let experts: Int
     let tensors: [ExpertTensors]
+    /// The quantization of the expert tensors: group size, bits per weight
+    /// and mode. Nil for floating-point experts.
+    let quantization: (groupSize: Int, bits: Int, mode: QuantizationMode)?
 
     /// Shape of one expert's packed weights.
     var expertShape: [Int] { tensors[0].weight.shape }
@@ -409,69 +412,97 @@ public final class ExpertStorage: @unchecked Sendable {
         let components = path.split(separator: ".").map(String.init)
         let projection = components.last ?? path
         let parent = components.dropLast(2).joined(separator: ".")
-        let quantizedLayer = linear as? QuantizedSwitchLinear
         guard linear.bias == nil, tensors["\(path).bias"] == nil else {
             throw ExpertStorageError.unsupported("its experts carry biases")
         }
-        // The module declares the shape of one expert's tensors.
-        let weightShape = Array(linear.weight.shape.dropFirst())
-        let scalesShape = quantizedLayer.map { Array($0.scales.shape.dropFirst()) }
 
-        // Stacked layout: the projection's own tensors hold every expert.
-        if let weight = tensors["\(path).weight"], weight.shape.first == experts,
-            weight.shape.count == weightShape.count + 1
-        {
-            let scales = quantizedLayer != nil ? tensors["\(path).scales"] : nil
+        var namespace: String
+        var slots: [ExpertTensors]
+        if let weight = tensors["\(path).weight"], weight.shape.first == experts {
+            // Stacked layout: the projection's own tensors hold every expert.
+            let scales = tensors["\(path).scales"]
             let biases = tensors["\(path).biases"]
-            if quantizedLayer == nil || scales != nil {
-                return ExpertProjectionPlan(
-                    path: path, namespace: path, experts: experts,
-                    tensors: (0 ..< experts).map { index in
-                        ExpertTensors(
-                            weight: weight.expert(index, of: experts),
-                            scales: scales?.expert(index, of: experts),
-                            biases: biases?.expert(index, of: experts))
-                    })
+            namespace = path
+            slots = (0 ..< experts).map { index in
+                ExpertTensors(
+                    weight: weight.expert(index, of: experts),
+                    scales: scales?.expert(index, of: experts),
+                    biases: biases?.expert(index, of: experts))
+            }
+        } else {
+            // Per-expert layout: one tensor per expert under the parent module,
+            // named after the checkpoint's own projection names. Candidates
+            // read "<container>.<projection>", e.g. "experts.gate_proj".
+            let candidates = perExpert[parent] ?? []
+            func candidate(_ projection: String) -> String? {
+                candidates.first { $0.split(separator: ".").last.map(String.init) == projection }
+            }
+            var match = candidate(projection)
+            if match == nil && candidate("w1") != nil && candidate("w2") != nil && candidate("w3") != nil {
+                // Mixtral-style checkpoints name the projections w1, w2 and w3.
+                match = ["gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"][projection].flatMap(candidate)
+            }
+            guard let match else {
+                throw ExpertStorageError.unsupported("its expert tensors use unknown names")
+            }
+            let parts = match.split(separator: ".").map(String.init)
+            let container = parts.dropLast().joined(separator: ".")
+            let name = parts.last ?? match
+            namespace = "\(parent).\(container)"
+            slots = []
+            for index in 0 ..< experts {
+                let base = "\(parent).\(container).\(index).\(name)."
+                guard let weight = tensors[base + "weight"] else {
+                    throw ExpertStorageError.unsupported("expert \(index) of \(path) is missing")
+                }
+                slots.append(ExpertTensors(
+                    weight: weight, scales: tensors[base + "scales"], biases: tensors[base + "biases"]))
+            }
+        }
+        for (index, slot) in slots.enumerated() {
+            guard slot.weight.shape == slots[0].weight.shape,
+                slot.scales?.shape == slots[0].scales?.shape,
+                slot.biases?.shape == slots[0].biases?.shape
+            else {
+                throw ExpertStorageError.unsupported("expert \(index) of \(path) differs from the others")
             }
         }
 
-        // Per-expert layout: one tensor per expert under the parent module,
-        // named after the checkpoint's own projection names.
-        // Candidates read "<container>.<projection>", e.g. "experts.gate_proj".
-        let candidates = perExpert[parent] ?? []
-        func candidate(_ projection: String) -> String? {
-            candidates.first { $0.split(separator: ".").last.map(String.init) == projection }
+        // The model converts its expert modules to quantized layers while
+        // loading, so the checkpoint tensors decide the quantization.
+        let weight = slots[0].weight
+        let outputs = linear.outputDims
+        let inputs = linear.inputDims
+        guard weight.shape.count == 2, weight.shape[0] == outputs else {
+            throw ExpertStorageError.unsupported("the expert tensors of \(path) do not match the model")
         }
-        var match = candidate(projection)
-        if match == nil && candidate("w1") != nil && candidate("w2") != nil && candidate("w3") != nil {
-            // Mixtral-style checkpoints name the projections w1, w2 and w3.
-            match = ["gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"][projection].flatMap(candidate)
-        }
-        guard let match else {
-            throw ExpertStorageError.unsupported("its expert tensors use unknown names")
-        }
-        let parts = match.split(separator: ".").map(String.init)
-        let container = parts.dropLast().joined(separator: ".")
-        let name = parts.last ?? match
-        var slots: [ExpertTensors] = []
-        for index in 0 ..< experts {
-            let base = "\(parent).\(container).\(index).\(name)."
-            guard let weight = tensors[base + "weight"], weight.shape == weightShape else {
-                throw ExpertStorageError.unsupported("expert \(index) of \(path) is missing")
+        var quantization: (groupSize: Int, bits: Int, mode: QuantizationMode)?
+        if let scales = slots[0].scales {
+            // Weights are packed into uint32 words: 32 / bits of them per word.
+            let bits = weight.shape[1] * 32 / inputs
+            guard [2, 3, 4, 6, 8].contains(bits), scales.shape.count == 2,
+                scales.shape[0] == outputs, inputs.isMultiple(of: scales.shape[1]),
+                inputs / scales.shape[1] > 0
+            else {
+                throw ExpertStorageError.unsupported("the expert tensors of \(path) use an unknown quantization")
             }
-            let scales = tensors[base + "scales"]
-            let biases = tensors[base + "biases"]
-            if quantizedLayer != nil ? scales == nil || scales!.shape != scalesShape : scales != nil {
-                throw ExpertStorageError.unsupported("the expert scales of \(path) do not match")
+            let groupSize = inputs / scales.shape[1]
+            let biases = slots[0].biases
+            let mode: QuantizationMode =
+                biases == nil && groupSize == 32 && scales.dtype == .uint8 ? .mxfp4 : .affine
+            quantization = (groupSize, bits, mode)
+        } else {
+            guard weight.shape == [outputs, inputs] else {
+                throw ExpertStorageError.unsupported("the expert tensors of \(path) do not match the model")
             }
-            slots.append(ExpertTensors(weight: weight, scales: scales, biases: biases))
-        }
-        // Quantizing unquantized experts on load would read them all.
-        guard !quantizing || quantizedLayer != nil else {
-            throw ExpertStorageError.unsupported("its experts would be quantized while loading")
+            // Quantizing floating-point experts on load would read them all.
+            guard !quantizing else {
+                throw ExpertStorageError.unsupported("its experts would be quantized while loading")
+            }
         }
         return ExpertProjectionPlan(
-            path: path, namespace: "\(parent).\(container)", experts: experts, tensors: slots)
+            path: path, namespace: namespace, experts: experts, tensors: slots,
+            quantization: quantization)
     }
 
     /// Expert projections found under each parent module in a per-expert
@@ -500,13 +531,17 @@ public final class ExpertStorage: @unchecked Sendable {
         let byPath = Dictionary(uniqueKeysWithValues: plans.map { ($0.path, $0) })
         let replacements: [(String, Module)] = model.leafModules().flattened().compactMap { path, module in
             guard let plan = byPath[path] else { return nil }
-            if let quantized = module as? QuantizedSwitchLinear {
-                return (path, StorageQuantizedSwitchLinear(quantized, plan: plan, storage: self))
+            guard let linear = module as? SwitchLinear else { return nil }
+            if let quantization = plan.quantization {
+                return (
+                    path,
+                    StorageQuantizedSwitchLinear(
+                        inputDims: linear.inputDims, outputDims: linear.outputDims,
+                        numExperts: linear.numExperts, groupSize: quantization.groupSize,
+                        bits: quantization.bits, mode: quantization.mode, plan: plan, storage: self)
+                )
             }
-            if let linear = module as? SwitchLinear {
-                return (path, StorageSwitchLinear(linear, plan: plan, storage: self))
-            }
-            return nil
+            return (path, StorageSwitchLinear(linear, plan: plan, storage: self))
         }
         model.update(modules: ModuleChildren.unflattened(replacements))
     }
@@ -604,14 +639,18 @@ public final class StorageQuantizedSwitchLinear: QuantizedSwitchLinear, @uncheck
     private let plan: ExpertProjectionPlan
     private unowned let storage: ExpertStorage
 
-    init(_ other: QuantizedSwitchLinear, plan: ExpertProjectionPlan, storage: ExpertStorage) {
+    init(
+        inputDims: Int, outputDims: Int, numExperts: Int,
+        groupSize: Int, bits: Int, mode: QuantizationMode,
+        plan: ExpertProjectionPlan, storage: ExpertStorage
+    ) {
         self.plan = plan
         self.storage = storage
         super.init(
-            inputDims: other.inputDims, outputDims: other.outputDims, numExperts: other.numExperts,
-            groupSize: other.groupSize, bits: other.bits, mode: other.mode,
+            inputDims: inputDims, outputDims: outputDims, numExperts: numExperts,
+            groupSize: groupSize, bits: bits, mode: mode,
             weight: MLXArray.zeros([1, 1], dtype: .uint32),
-            scales: MLXArray.zeros([1, 1], dtype: other.scales.dtype),
+            scales: MLXArray.zeros([1, 1], dtype: plan.tensors[0].scales?.dtype ?? .float16),
             biases: nil, bias: nil)
     }
 
