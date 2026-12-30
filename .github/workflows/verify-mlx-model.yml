@@ -1,0 +1,47 @@
+name: Verify and package an MLX model
+
+# Downloads an MLX model from Hugging Face, runs the app's MLX engine check
+# against it on real Metal and uploads the complete model folder as an
+# artifact. Runs only on demand.
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: 'Hugging Face repository in MLX format'
+        required: true
+        default: 'mlx-community/Qwen3-1.7B-4bit'
+
+jobs:
+  verify:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Download the model and check it with the app engine
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mlxvenv"
+          "$RUNNER_TEMP/mlxvenv/bin/pip" install --quiet huggingface_hub
+          "$RUNNER_TEMP/mlxvenv/bin/python" scripts/prepare-mlx.py
+          model="$RUNNER_TEMP/model"
+          "$RUNNER_TEMP/mlxvenv/bin/python" scripts/fetch-mlx-check-model.py "$model" "$REPOSITORY"
+          (cd Packages/NethMLX && swift build -c release --product mlx-check)
+          Packages/NethMLX/.build/release/mlx-check "$model"
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+      - name: Package the verified model
+        run: |
+          name="${REPOSITORY##*/}"
+          mkdir -p "$RUNNER_TEMP/package"
+          cp -R "$RUNNER_TEMP/model" "$RUNNER_TEMP/package/$name"
+          (cd "$RUNNER_TEMP/package" && zip -r -X "$RUNNER_TEMP/$name-MLX.zip" "$name")
+          ls -lh "$RUNNER_TEMP/$name-MLX.zip"
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: MLX-model-verified
+          path: ${{ runner.temp }}/*-MLX.zip
+          if-no-files-found: error
+          compression-level: 0

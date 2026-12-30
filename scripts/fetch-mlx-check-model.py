@@ -21,21 +21,22 @@ CANDIDATES = [
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("destination", type=Path)
+    parser.add_argument("repository", nargs="?", help="optional repository to fetch instead of the candidates")
     args = parser.parse_args()
 
+    candidates = [(args.repository, "main")] if args.repository else CANDIDATES
     last_error: Exception | None = None
-    for repository, revision in CANDIDATES:
+    for repository, revision in candidates:
         try:
             snapshot_download(
                 repo_id=repository,
                 revision=revision,
                 local_dir=args.destination,
                 allow_patterns=[
-                    "config.json",
-                    "generation_config.json",
+                    "*.json",
+                    "*.md",
+                    "*.txt",
                     "model.safetensors*",
-                    "tokenizer*",
-                    "special_tokens_map.json",
                     "chat_template*",
                     "*.jinja",
                 ],
