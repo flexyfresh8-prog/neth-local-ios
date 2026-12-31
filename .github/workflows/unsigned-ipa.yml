@@ -18,7 +18,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Install the check's system dependencies
-        run: apt-get update -qq && apt-get install -y -qq liblapack-dev libblas-dev gfortran python3
+        # The image carries Swift, git and python3; curl downloads the sources
+        # and gfortran, BLAS and LAPACK are what the MLX build links.
+        run: apt-get update -qq && apt-get install -y -qq curl ca-certificates liblapack-dev libblas-dev gfortran python3
       - uses: actions/checkout@v6
         with:
           persist-credentials: false

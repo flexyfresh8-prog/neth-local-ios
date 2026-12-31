@@ -131,6 +131,12 @@ def main() -> None:
             weights.add(f"{base}.bias", "BF16", [EXPERTS, outputs], bf16_tensor(EXPERTS, outputs))
     weights.add("model.norm.weight", "BF16", [HIDDEN], bf16_tensor(HIDDEN))
     linear("lm_head", VOCAB, HIDDEN, bias=False)
+    # Greedy decoding must not end the synthetic reply early: the head's rows
+    # for the control tokens (<|return|>, <|call|> ...) are zero, so their
+    # logit is 0 -- below the winning word at every step, as the largest of
+    # the word logits is positive unless all of them are (a 2^-88 chance).
+    head = weights.tensors["lm_head.weight"][2]
+    head[: len(SPECIALS)] = 0
     weights.write(args.destination / "model.safetensors")
 
     quantization = {"group_size": group, "bits": 4}

@@ -52,22 +52,33 @@ public struct MlxStorageInfo: Sendable, Equatable {
     /// Reads are verified against per-tensor checksums.
     public let verifying: Bool
 
-    public static let inactive = MlxStorageInfo(
-        active: false, projections: 0, experts: 0, coldBytes: 0, hotBytes: 0, biasBytes: 0, cacheBytes: 0,
-        architecture: "", prefetch: false, ioMode: "", verifying: false)
+    public init(
+        active: Bool = false, projections: Int = 0, experts: Int = 0, coldBytes: Int64 = 0,
+        hotBytes: Int64 = 0, biasBytes: Int64 = 0, cacheBytes: Int64 = 0, architecture: String = "",
+        prefetch: Bool = false, ioMode: String = "", verifying: Bool = false
+    ) {
+        self.active = active
+        self.projections = projections
+        self.experts = experts
+        self.coldBytes = coldBytes
+        self.hotBytes = hotBytes
+        self.biasBytes = biasBytes
+        self.cacheBytes = cacheBytes
+        self.architecture = architecture
+        self.prefetch = prefetch
+        self.ioMode = ioMode
+        self.verifying = verifying
+    }
+
+    /// No model is loaded, or the loaded one keeps every weight in memory.
+    public static let inactive = MlxStorageInfo()
 
     init(_ status: ExpertStorageStatus) {
-        active = status.active
-        projections = status.projections
-        experts = status.experts
-        coldBytes = status.coldBytes
-        hotBytes = status.hotBytes
-        biasBytes = status.biasBytes
-        cacheBytes = status.cacheBytes
-        architecture = status.architecture
-        prefetch = status.prefetch
-        ioMode = status.ioMode.rawValue
-        verifying = status.verifying
+        self.init(
+            active: status.active, projections: status.projections, experts: status.experts,
+            coldBytes: status.coldBytes, hotBytes: status.hotBytes, biasBytes: status.biasBytes,
+            cacheBytes: status.cacheBytes, architecture: status.architecture, prefetch: status.prefetch,
+            ioMode: status.ioMode.rawValue, verifying: status.verifying)
     }
 }
 
