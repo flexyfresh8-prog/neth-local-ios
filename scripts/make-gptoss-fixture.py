@@ -113,7 +113,9 @@ def main() -> None:
         linear(f"{attention}.k_proj", KV_HEADS * HEAD_DIM, HIDDEN)
         linear(f"{attention}.v_proj", KV_HEADS * HEAD_DIM, HIDDEN)
         linear(f"{attention}.o_proj", HIDDEN, HEADS * HEAD_DIM)
-        weights.add(f"{attention}.sinks", "F32", [HEADS], (rng.standard_normal(HEADS) * 0.1).astype(np.float32))
+        # The sinks must be promotable to the attention's output type: for a
+        # bfloat16 model that is bfloat16 (float32 is rejected by MLX).
+        weights.add(f"{attention}.sinks", "BF16", [HEADS], bf16_tensor(HEADS))
         for norm in ("input_layernorm", "post_attention_layernorm"):
             weights.add(f"{prefix}.{norm}.weight", "BF16", [HIDDEN], bf16_tensor(HIDDEN))
         linear(f"{prefix}.mlp.router", EXPERTS, HIDDEN)

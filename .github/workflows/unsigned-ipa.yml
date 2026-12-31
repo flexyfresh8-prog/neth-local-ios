@@ -55,16 +55,6 @@ jobs:
           "$RUNNER_TEMP/mlxvenv/bin/python" scripts/fetch-mlx-check-model.py "$model"
           (cd Packages/NethMLX && swift build -c release --product mlx-check)
           Packages/NethMLX/.build/release/mlx-check "$model"
-          # A quantized mixture-of-experts model must reply the same with its
-          # experts on storage (read a few at a time) as fully resident, in
-          # every verified configuration: the chunked stacked gather
-          # ("stack"), the segmented cache ("lru", "prefetch", the F_NOCACHE
-          # reads of "prefetch-nocache").
-          moe="$RUNNER_TEMP/mlx-check-moe"
-          "$RUNNER_TEMP/mlxvenv/bin/python" scripts/fetch-mlx-check-model.py "$moe" \
-            mlx-community/OLMoE-1B-7B-0125-Instruct-4bit
-          MLX_CHECK_STORAGE=1 MLX_CHECK_CHUNK_BYTES=5242880 MLX_CHECK_CONFIGS=stack,lru,prefetch,prefetch-nocache \
-            Packages/NethMLX/.build/release/mlx-check "$moe" "Name three colors and stop."
           # GPT-OSS experts carry biases: the synthetic checkpoints (mxfp4 and
           # affine, with checksums) must match the resident model in every
           # verified configuration, then benchmark them.
@@ -81,6 +71,16 @@ jobs:
               MLX_CHECK_REPORT="$RUNNER_TEMP/bench-gptoss-$variant.json" \
               Packages/NethMLX/.build/release/mlx-check "$fixture" "Name three colors and stop."
           done
+          # A quantized mixture-of-experts model must reply the same with its
+          # experts on storage (read a few at a time) as fully resident, in
+          # every verified configuration: the chunked stacked gather
+          # ("stack"), the segmented cache ("lru", "prefetch", the F_NOCACHE
+          # reads of "prefetch-nocache").
+          moe="$RUNNER_TEMP/mlx-check-moe"
+          "$RUNNER_TEMP/mlxvenv/bin/python" scripts/fetch-mlx-check-model.py "$moe" \
+            mlx-community/OLMoE-1B-7B-0125-Instruct-4bit
+          MLX_CHECK_STORAGE=1 MLX_CHECK_CHUNK_BYTES=5242880 MLX_CHECK_CONFIGS=stack,lru,prefetch,prefetch-nocache \
+            Packages/NethMLX/.build/release/mlx-check "$moe" "Name three colors and stop."
           # The OLMoE benchmark, three trials per configuration, goes to the
           # report artifact. Its numbers are this Mac runner's, not an iPad's.
           MLX_CHECK_BENCH=1 MLX_CHECK_TRIALS=3 MLX_CHECK_TOKENS=96 \
