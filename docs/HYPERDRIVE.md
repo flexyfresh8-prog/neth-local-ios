@@ -8,7 +8,7 @@ was built, why, what was measured, and what was not.
 
 - Code: `Packages/HyperdriveCore` (the engine, pure Swift), `Packages/NethMLX/Storage` (the MLX glue, compiled into MLXLMCommon by `scripts/prepare-mlx.py`).
 - Branch: `hyperdrive-a16`, based on `main` at `49ec530`, which is also tagged `baseline-before-hyperdrive`. `main` is untouched.
-- Tests: `cd Packages/HyperdriveCore && swift test` (77 tests, Linux or macOS); the glue against MLX built from source: `scripts/check-glue-linux.sh` (9 tests, about a quarter of an hour of build on two cores).
+- Tests: `cd Packages/HyperdriveCore && swift test` (77 tests) and `scripts/check-glue-linux.sh` (9 tests against MLX built from its pinned sources, CPU backend). CI runs both on Linux; **the suite itself has not been run on macOS** — the Mac job compiles the package for iPad and exercises the engine end to end through `mlx-check` on Metal.
 
 ## 1. Why GPT-OSS expert biases were rejected
 
@@ -24,10 +24,10 @@ GPT-OSS builds every expert projection with `bias: true` (`SwiGLUSwitchGLU` in m
 
 The fix keeps the bias semantics of the resident model, not just the weights:
 
-- `ExpertPlanner` records a `ResidentBias` per projection (rows = the expert slices of the stacked bias, or the per-expert bias tensors), validates it against the architecture adapter (`gpt-oss` requires the bias on every projection, `qwen3-moe`/`olmoe` forbid one, `mixtral` allows one) and against the module (`biasShape`).
+- `ExpertPlanner` records a `ResidentBias` per projection (rows = the expert slices of the stacked bias, or the per-expert bias tensors), validates it against the architecture adapter (`Architectures.swift`: `gpt-oss` requires every projection module to be built with a bias; `qwen3-moe`, `lfm2-moe` and `mixtral` build none, so a module that has one where the checkpoint has none is rejected; `olmoe` and the generic adapter leave it optional) and against the module (`biasShape`).
 - `ExpertStorage.apply` reads every bias once into one resident `[experts, outputs]` array of the checkpoint's dtype, coalescing contiguous rows into single reads.
 - `StorageQuantizedSwitchLinear` / `StorageSwitchLinear` add it exactly as upstream does — `result + MLX.expandedDimensions(bias[indices], axis: -2)` — after the experts' outputs, with the ids clamped to valid experts (an out-of-range router id would otherwise index past the bias tensor). A module built with a bias whose checkpoint has none keeps a zero bias (no term), as the regular loader does.
-- Biases stay out of the cache: they are ~0.7 MB per layer for GPT-OSS-20b and are used by every token.
+- Biases stay out of the cache: for GPT-OSS-20b they are 3 projections × 2880 outputs × 32 experts × 2 bytes ≈ 0.55 MB per layer at bf16 (≈13 MB over 24 layers) and are used by every token.
 
 Validated numerically: `scripts/check-glue-linux.sh` compares the storage layers with resident `QuantizedSwitchLinear`/`SwitchLinear` modules holding the same tensors for affine 4-bit, mxfp4 and bf16 experts with biases, stacked and per-expert layouts, in decode, batch and prefill shapes (`GlueTests.swift`: maximum absolute difference below 0.05 on bf16 outputs, 0.0 in most cases).
 
@@ -60,7 +60,7 @@ router → ids ──► ExpertStorage.projection
 - Frequency-aware admission: a decayed access count `f = f·2^(−Δ/halfLife) + 1` with a 256-access half-life; an expert is admitted to warm at 1.5 and promoted to hot at 2.5, so a one-time read (prefill of an unusual prompt) never displaces a repeatedly used expert. Evicted experts remember their frequency so a second demand re-admits them.
 - Byte budgets per segment (hot 60 %, warm 25 %, probation 5 %, prefetch 10 % of the budget; a segment may use what the others leave). The budget defaults to everything the resident weights leave free above a 512 MB reserve, bounded to 64 MB … 8 GB, and the cap set by `cacheBytes` is never exceeded.
 - Pins: a demanded expert is pinned for the next step (`pinnedUntil = step + 2`), so the pass that needs it cannot evict it; pins are dropped as steps advance.
-- Memory pressure: `MemoryPressureMonitor` (DispatchSource, Darwin) feeds `HyperdriveEngine.setPressure`, which shrinks the budget to 75/50/25 % at warning/critical and restores it as the system normalises; every 16 steps the engine re-evaluates the budget against `os_proc_available_memory()`.
+- Memory pressure: `MemoryPressureMonitor` (DispatchSource, Darwin) feeds `HyperdriveEngine.setPressure`, which scales the budget by 1 / 0.75 / 0.5 / 0.25 as the pressure level rises and restores it as the system normalises; every 16 steps (`budgetCheckInterval`) the engine re-evaluates the budget against `os_proc_available_memory()`.
 - Safe eviction: the cache holds `ExpertTensors` (MLX arrays). An eviction only drops the cache's reference; a graph that still uses those arrays keeps them alive through MLX's own reference counting, so nothing is freed under a pending GPU operation. The arrays are materialized by `MLX.eval` in the loader, before they are handed out, so the GPU never triggers a read.
 - No copies by the engine: a tensor's bytes are read once into the array's own buffer and the cache stores the arrays; decode consumes them in place. (Any copy Metal itself makes on first use of a buffer is MLX's and was not measured, see Tier 3.)
 
@@ -85,15 +85,16 @@ Hits, prefetch hits, misses, joined reads, evictions and bytes, prefetch wasted/
 
 ## 3. Architecture adapters
 
-Adapters declare the bias policy, the block marker, the projection names and the declared model types (`Architectures.swift`); the planner validates the tensors of every projection (shape against the module's dimensions, dtype, quantization parameters from the packed width and scales shape, stacked or per-expert layout) before anything is offloaded.
-
-| Adapter | Declared `model_type` | Bias policy | Layout validated | Numerical validation |
+| Adapter (`Architectures.swift` name) | Detected from | Bias policy | Layout validated | Numerical validation |
 | --- | --- | --- | --- | --- |
-| `gpt-oss` | `gpt_oss`, `gptoss`; or `.mlp.experts` marker | required on every projection | stacked (mlx-community 4-bit/8-bit layout: `gate/up/down_proj.{weight,scales,biases,bias}`), mxfp4 and affine | Linux glue tests with synthetic checkpoints; Mac CI, Metal: `scripts/make-gptoss-fixture.py` checkpoints (mxfp4 and affine, with checksums), resident vs `stack`/`lru`/`prefetch`/`prefetch-nocache` — token for token (run 52938788019) |
-| `olmoE` | `olmoe` | optional | stacked | Mac CI, Metal: resident vs the four configurations, token for token, sorted prefill included (all four stacked in run 52924892952; `lru`/`prefetch`/`prefetch-nocache` on the per-expert decode path in runs 52937627341 and 52938788019) |
-| `lfm2-moe` | `lfm2` | optional | stacked | planner tests only — not claimed numerically |
-| `mixtral` | `mixtral` | optional | per-expert (`w1/w2/w3` mapping) | planner tests only — not claimed numerically |
-| `generic` | anything else | optional | stacked/per-expert | planner tests; offload is attempted and fails closed if a projection does not validate |
+| `gpt-oss` | `model_type` `gpt_oss`, `gptoss` (or an architecture name such as `GptOssForCausalLM`), or the `.mlp.experts` block marker | required: every projection module built with a bias | stacked (mlx-community 4-bit/8-bit layout: `gate/up/down_proj.{weight,scales,biases,bias}`), mxfp4 and affine | Linux glue tests with synthetic checkpoints; Mac CI, Metal: `scripts/make-gptoss-fixture.py` checkpoints (mxfp4 and affine, with checksums), resident vs `stack`/`lru`/`prefetch`/`prefetch-nocache` — token for token (run 52938788019) |
+| `olmoe` | `olmoe` | optional (`mlp_bias`) | stacked | Mac CI, Metal: resident vs the four configurations, token for token, sorted prefill included (all four stacked in run 52924892952; `lru`/`prefetch`/`prefetch-nocache` on the per-expert decode path in runs 52937627341 and 52938788019) |
+| `qwen3-moe` | `qwen3_moe` | none: a module bias the checkpoint does not carry is rejected | stacked | planner tests only (`testQwen3MoEPlansWithoutBiases`) — not claimed numerically on this branch |
+| `lfm2-moe` | `lfm2` | none | stacked | planner tests only — not claimed numerically |
+| `mixtral` | `mixtral` (or `MixtralForCausalLM`) | none | per-expert (`w1`/`w2`/`w3` mapped to gate/down/up) and stacked | planner tests only — not claimed numerically |
+| `switch-experts` (generic) | any other model with switch projections | optional | stacked / per-expert | planner tests; offload is attempted and fails closed if a projection does not validate |
+
+An adapter checks a block's projections against its three expected names and its bias policy; the planner validates the tensors of every projection (shape against the module's dimensions, dtype, quantization parameters from the packed width and scales shape, stacked or per-expert layout) before anything is offloaded.
 
 Dense inference is untouched: `ExpertStorageMode.off` (and every model without `SwitchLinear` leaves) loads exactly as before.
 
@@ -137,7 +138,7 @@ GPU idle could not be measured: MLX exposes no GPU busy counter without Metal pe
 
 | Suite | Where | Count | Status |
 | --- | --- | --- | --- |
-| `HyperdriveCoreTests` — planner/bias/quantization inference, every I/O backend, virtual file, truncation, checksum index (incl. concurrent reads), cache LRU/admission/eviction/pins, predictor, prefetch queue (dedup, cancel), memory budget, engine (demand joins, failure, prefetch, decode/prefill steps) | Linux (Swift 6.2.3), macOS | 77 | all pass |
+| `HyperdriveCoreTests` — planner/bias/quantization inference, every I/O backend, virtual file, truncation, checksum index (incl. concurrent reads), cache LRU/admission/eviction/pins, predictor, prefetch queue (dedup, cancel), memory budget, engine (demand joins, failure, prefetch, decode/prefill steps) | Linux only (CI `swift:6.2` container, run 52938788019; `ci-hyperdrive-core-52938788019.log`); not run on macOS | 77 | all pass (14 cache, 14 engine, 17 planner, 8 storage, 5 routing, 8 predictor, 4 queue, 5 budget, 2 xxHash) |
 | `GlueTests` (Linux, real MLX CPU backend): stacked/per-expert × affine/mxfp4/bf16 × decode/batch/prefill × unsorted and gather-sorted inputs, equality with resident modules, zero-bias, truncation, checksum verification and corruption detection, NaN failure path, no error left on the stream after a failed read | `scripts/check-glue-linux.sh` (CI, `swift:6.2` container) | 9 | all pass (run 52938788019); the glue also compiles in Swift 6 language mode, as MLXLMCommon does |
 | Mac CI (`unsigned-ipa.yml`, run 52938788019, commit `61a402a`), dense Qwen3-0.6B generation | `xcode-27` runner ("Apple M1 (Virtual)", Metal) | 1 | pass (96 tokens) |
 | Mac CI, OLMoE-1B-7B-4bit experts on storage vs resident, greedy reply | same | 4 configurations (`stack`, `lru`, `prefetch`, `prefetch-nocache`; 48 projections, 64 experts, 3456 MB on storage, 257 MB resident), `lru`/`prefetch`/`prefetch-nocache` on the per-expert decode path | all match token for token (sorted 19-token prefill included) |
