@@ -48,13 +48,12 @@ public struct HyperdriveOptions: Sendable, Equatable {
     /// Verify every expert against per-tensor checksums. The first load of a
     /// model reads its experts once to build the index.
     public var verifyChecksums = false
-    /// Experimental on Metal: calls routing to at most this many distinct
-    /// experts (every decode step) compute one matmul per expert over the
-    /// cached arrays instead of stacking them for the gather matmul. The
-    /// path matched the resident model on the Linux CPU backend but not on
-    /// the Metal runner, so it is off (0) until the difference is found and
-    /// fixed; 0 always stacks chunks of experts, which is verified.
-    public var perExpertLimit = 0
+    /// Calls routing to at most this many distinct experts -- every decode
+    /// step -- compute one matmul per expert over the cached arrays, which
+    /// reads each weight once instead of stacking a copy. Larger calls
+    /// (prefill) stack chunks of experts for the gather matmul, as does
+    /// every call with 0.
+    public var perExpertLimit = 32
     /// Segments, thresholds and pins of the expert cache.
     public var cache = CachePolicy()
 
@@ -550,7 +549,10 @@ public final class ExpertStorage: @unchecked Sendable {
         let topK = max(1, indices.shape.last ?? 1)
         let (order, slots) = Routing.slots(raw, experts: experts)
         let ids = MLXArray(raw.map { Int(min($0, UInt32(experts - 1))) }).asType(.uint32).reshaped(indices.shape)
-        return (order, slots, topK, raw.count / topK, ids)
+        // A flat router output belongs to a gather-sorted call: one entry per
+        // route (at least 64 of them), not one per token and slot.
+        let tokens = indices.shape.count > 1 ? raw.count / topK : raw.count
+        return (order, slots, topK, tokens, ids)
     }
 
     private static func evaluateRoutes(_ indices: MLXArray, into raw: inout [UInt32]) throws {
@@ -668,7 +670,9 @@ public final class ExpertStorage: @unchecked Sendable {
     /// stacking a copy of every expert.
     ///
     /// - Parameters:
-    ///   - x: the projections' input: `[tokens, ..., inputDims]`
+    ///   - x: the projections' input: one row per token (`[tokens, ..., inputDims]`)
+    ///     or, for a call the model gather-sorted, one row per route in
+    ///     expert-sorted order
     ///   - order: distinct routed experts, in order of first use
     ///   - slots: for every route, its position in `order`
     func perExpert(
@@ -678,15 +682,19 @@ public final class ExpertStorage: @unchecked Sendable {
         let units = order.map { ExpertUnit(group: group.id, expert: $0) }
         let payload = try acquire(units)
         let (rows, routeRow) = Routing.rows(slots: slots, experts: order.count)
-        // Route r belongs to token r / topK; every token has topK routes.
         let inputs = x.reshaped([-1, x.dim(-1)])
+        // Unsorted, route r belongs to token r / topK and reads that token's
+        // row. A call with many routes arrives gather-sorted (`gatherSort` in
+        // mlx-swift-lm): x then has one row per route, in expert-sorted
+        // order, and route r reads row r.
+        let perRoute = inputs.dim(0) == slots.count
         var outputs: [MLXArray] = []
         outputs.reserveCapacity(order.count)
         for (local, unit) in units.enumerated() {
             guard let tensors = payload[unit] else {
                 throw ExpertStorageError.corrupt("\(unit) was not loaded")
             }
-            let tokenRows = rows[local].map { UInt32($0 / topK) }
+            let tokenRows = rows[local].map { perRoute ? UInt32($0) : UInt32($0 / topK) }
             let input = MLX.take(inputs, MLXArray(tokenRows), axis: 0)
             if let quantization = layout.quantization {
                 let (weight, scales, biases) = try tensors.quantized(layout)
@@ -699,7 +707,27 @@ public final class ExpertStorage: @unchecked Sendable {
         }
         let gathered = MLX.concatenated(outputs, axis: 0)
         let ordered = MLX.take(gathered, MLXArray(routeRow.map(UInt32.init)), axis: 0)
-        return ordered.reshaped(indices.shape + [1, layout.weightShape[0]])
+        return ordered.reshaped(gatherShape(x, indices: indices, layout: layout))
+    }
+
+    /// The shape the gather matmul returns for this call, which every
+    /// storage path hands back: one row per token and slot, or one per route
+    /// for a gather-sorted call. Computed from zero weights; never evaluated.
+    private func gatherShape(_ x: MLXArray, indices: MLXArray, layout: ProjectionLayout) -> [Int] {
+        let weights = MLX.stacked([MLXArray.zeros(layout.weightShape, dtype: layout.weightDType.mlx)])
+        let routes = MLXArray.zeros(indices.shape, dtype: .uint32)
+        guard let quantization = layout.quantization else {
+            return MLX.gatherMM(x, weights.swappedAxes(-1, -2), rhsIndices: routes).shape
+        }
+        let scales = MLX.stacked([
+            MLXArray.zeros(layout.scalesShape ?? [0], dtype: layout.scalesDType?.mlx ?? .float16),
+        ])
+        let biases = layout.quantBiasesShape.map { shape in
+            MLX.stacked([MLXArray.zeros(shape, dtype: layout.quantBiasesDType?.mlx ?? .float16)])
+        }
+        return MLX.gatherQuantizedMM(
+            x, weights, scales: scales, biases: biases, rhsIndices: routes, transpose: true,
+            groupSize: quantization.groupSize, bits: quantization.bits, mode: quantization.mode.mlx).shape
     }
 
     /// Reads the experts of one chunk, from the cache or from storage, and

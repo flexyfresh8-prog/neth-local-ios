@@ -24,13 +24,9 @@
 // MLX_CHECK_REPORT names a JSON file for the results.
 //
 //   stack (original + offload): mmap reads, chunked stacked gather, plain cache
-//   lru:     segmented cache, no prefetch
+//   lru:     segmented cache, one matmul per expert in decode, no prefetch
 //   prefetch: lru + predictive prefetch (the Hyperdrive configuration)
 //   prefetch-nocache: prefetch with F_NOCACHE reads
-//   per-expert, per-expert-prefetch: the same with one matmul per expert in
-//     every decode step instead of the stacked gather -- experimental, not
-//     in "all": on the Metal runner its reply differed from the resident
-//     one's (see MLX_CHECK_DIAGNOSE).
 //
 // Configuration overrides: MLX_CHECK_IO (pread, preadNoCache, mmap),
 // MLX_CHECK_PER_EXPERT (the per-expert limit), MLX_CHECK_PREFETCH (0/1),
@@ -85,11 +81,9 @@ struct Configuration {
 
 let offloadConfigurations: [Configuration] = [
     Configuration(name: "stack", title: "original + offload", offload: true, prefetch: false, io: "mmap", perExpertLimit: 0),
-    Configuration(name: "lru", title: "hyperdrive lru", offload: true, prefetch: false, io: "pread", perExpertLimit: 0),
-    Configuration(name: "prefetch", title: "lru + prefetch", offload: true, prefetch: true, io: "pread", perExpertLimit: 0),
-    Configuration(name: "prefetch-nocache", title: "lru + prefetch, uncached reads", offload: true, prefetch: true, io: "preadNoCache", perExpertLimit: 0),
-    Configuration(name: "per-expert", title: "hyperdrive lru, one matmul per expert (experimental)", offload: true, prefetch: false, io: "pread", perExpertLimit: 32),
-    Configuration(name: "per-expert-prefetch", title: "lru + prefetch, one matmul per expert (experimental)", offload: true, prefetch: true, io: "pread", perExpertLimit: 32),
+    Configuration(name: "lru", title: "hyperdrive lru", offload: true, prefetch: false, io: "pread", perExpertLimit: 32),
+    Configuration(name: "prefetch", title: "lru + prefetch", offload: true, prefetch: true, io: "pread", perExpertLimit: 32),
+    Configuration(name: "prefetch-nocache", title: "lru + prefetch, uncached reads", offload: true, prefetch: true, io: "preadNoCache", perExpertLimit: 32),
 ]
 let residentConfiguration = Configuration(
     name: "resident", title: "original", offload: false, prefetch: false, io: "", perExpertLimit: 0)

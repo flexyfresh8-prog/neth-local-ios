@@ -383,6 +383,27 @@ func compare(
         XCTAssertEqual(got.shape, wanted.shape, "\(spec.name) \(name) \(label)", file: file, line: line)
         XCTAssertLessThan(difference, 0.05, "\(spec.name) \(name) \(label): outputs differ", file: file, line: line)
         XCTAssertTrue(difference.isFinite, "\(spec.name) \(name) \(label): NaN output", file: file, line: line)
+        // The model gather-sorts any call with 64 routes or more: x then has
+        // one row per route, in expert-sorted order, and the router output is
+        // flat. The resident module receives the same call.
+        if routes.tokens * routes.topK >= 64, let reference {
+            let expertIds = idx.flattened().asType(.uint32).asArray(UInt32.self)
+            let order = (0 ..< expertIds.count).sorted { (expertIds[$0], $0) < (expertIds[$1], $1) }
+            let sortedX = MLX.take(
+                x.reshaped([-1, widths[name]!]), MLXArray(order.map { UInt32($0 / routes.topK) }), axis: 0
+            ).reshaped([expertIds.count, 1, 1, widths[name]!])
+            let sortedIdx = MLXArray(order.map { Int(expertIds[$0]) })
+            let sortedGot = storage_.callAsFunction(sortedX, sortedIdx, sortedIndices: true)
+            let sortedWanted = reference.model.layers[0].mlp.experts.projections.first { $0.0 == name }!.1
+                .callAsFunction(sortedX, sortedIdx, sortedIndices: true)
+            let sortedDifference = maximumDifference(sortedGot, sortedWanted)
+            XCTAssertEqual(
+                sortedGot.shape, sortedWanted.shape, "\(spec.name) \(name) \(label), sorted", file: file, line: line)
+            XCTAssertLessThan(
+                sortedDifference, 0.05, "\(spec.name) \(name) \(label), sorted: outputs differ", file: file,
+                line: line)
+            XCTAssertTrue(sortedDifference.isFinite, "\(spec.name) \(name) \(label), sorted: NaN output", file: file, line: line)
+        }
     }
     XCTAssertNil(ExpertStorage.shared.consumeFailure(), "\(spec.name) \(label): a projection failed", file: file, line: line)
 }
@@ -408,8 +429,8 @@ final class GlueTests: XCTestCase {
     private func offload(_ spec: Spec, url: URL, model: FakeModel, verify: Bool = true) throws {
         var options = HyperdriveOptions()
         options.verifyChecksums = verify
-        // Off by default on Metal; the CPU backend still checks the opt-in
-        // per-expert path: decode and batch below go one matmul per expert.
+        // Decode and batch below go one matmul per expert, the long prompt
+        // through the stacked gather; the engine's default is the same.
         options.perExpertLimit = 32
         ExpertStorage.shared.configure(mode: .on, chunkBytes: 3 * 1024, options: options)
         let namespaces = try ExpertStorage.shared.prepare(model: model, urls: [url], quantizing: false)
