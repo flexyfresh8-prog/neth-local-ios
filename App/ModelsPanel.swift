@@ -189,7 +189,7 @@ struct ModelPanel: View {
                     LabeledContent("Active context", value: active.detail)
                 }
             } header: { Text("Inference") } footer: {
-                Text("Automatic runs GGUF files on llama.cpp and MLX folders on MLX. MLX uses the GPU through Metal. A mixture-of-experts MLX model larger than memory keeps its experts on storage (Hyperdrive): a segmented cache, predictive prefetch and one matmul per routed expert. Verify checksums indexes the experts once, then checks every read.")
+                Text("Automatic runs GGUF files on llama.cpp and MLX folders on MLX. MLX uses the GPU through Metal. A mixture-of-experts MLX model larger than memory keeps its experts on storage (Hyperdrive): a segmented cache, predictive prefetch and expert weights read from storage a few experts at a time. Verify checksums indexes the experts once, then checks every read.")
                 Text("Q4 and Q8 compress the bundled Qwen model’s active attention cache. iPadOS memory can reduce the actual context. Older chat excerpts are stored on disk.")
                 if available > 0 {
                     Text("iPadOS reports \(LocalModels.size(available)) of additional memory available to this app.")

@@ -56,15 +56,18 @@ jobs:
           (cd Packages/NethMLX && swift build -c release --product mlx-check)
           Packages/NethMLX/.build/release/mlx-check "$model"
           # A quantized mixture-of-experts model must reply the same with its
-          # experts on storage (read a few at a time) as fully resident.
+          # experts on storage (read a few at a time) as fully resident, in
+          # every verified configuration: the chunked stacked gather
+          # ("stack"), the segmented cache ("lru", "prefetch", the F_NOCACHE
+          # reads of "prefetch-nocache").
           moe="$RUNNER_TEMP/mlx-check-moe"
           "$RUNNER_TEMP/mlxvenv/bin/python" scripts/fetch-mlx-check-model.py "$moe" \
             mlx-community/OLMoE-1B-7B-0125-Instruct-4bit
-          MLX_CHECK_STORAGE=1 MLX_CHECK_CHUNK_BYTES=5242880 \
+          MLX_CHECK_STORAGE=1 MLX_CHECK_CHUNK_BYTES=5242880 MLX_CHECK_CONFIGS=stack,lru,prefetch,prefetch-nocache \
             Packages/NethMLX/.build/release/mlx-check "$moe" "Name three colors and stop."
           # GPT-OSS experts carry biases: the synthetic checkpoints (mxfp4 and
           # affine, with checksums) must match the resident model in every
-          # offload configuration, then benchmark them.
+          # verified configuration, then benchmark them.
           for variant in mxfp4 affine; do
             fixture="$RUNNER_TEMP/gptoss-$variant"
             if [ "$variant" = affine ]; then
@@ -101,6 +104,35 @@ jobs:
             out/NethLocal.entitlements
           if-no-files-found: error
           compression-level: 0
+      # The per-expert decode matmul is experimental: on this runner its reply
+      # differs from the resident model's, so it is off by default and these
+      # runs record where the difference is (the tensors three ways) without
+      # gating the build, which only ships the verified stacked path.
+      - name: Diagnose the experimental per-expert matmul path (does not gate the build)
+        continue-on-error: true
+        run: |
+          mkdir -p out/diag
+          check=Packages/NethMLX/.build/release/mlx-check
+          moe="$RUNNER_TEMP/mlx-check-moe"
+          MLX_CHECK_STORAGE=1 MLX_CHECK_CHUNK_BYTES=5242880 MLX_CHECK_CONFIGS=per-expert,per-expert-prefetch \
+            "$check" "$moe" "Name three colors and stop." \
+            || echo "EXPERIMENTAL: the per-expert reply differs from the resident reply"
+          MLX_CHECK_STORAGE=1 MLX_CHECK_CONFIGS=per-expert MLX_CHECK_IO=mmap \
+            "$check" "$moe" "Name three colors and stop." \
+            || echo "EXPERIMENTAL: the per-expert reply differs from the resident reply (mmap reads)"
+          MLX_CHECK_DIAGNOSE=1 MLX_CHECK_DIAGNOSE_REPORT="$RUNNER_TEMP/diagnose-olmoe.json" \
+            "$check" "$moe" || echo "EXPERIMENTAL: the OLMoE diagnosis did not complete"
+          for variant in mxfp4 affine; do
+            MLX_CHECK_DIAGNOSE=1 MLX_CHECK_DIAGNOSE_REPORT="$RUNNER_TEMP/diagnose-gptoss-$variant.json" \
+              "$check" "$RUNNER_TEMP/gptoss-$variant" \
+              || echo "EXPERIMENTAL: the GPT-OSS $variant diagnosis did not complete"
+          done
+          cp "$RUNNER_TEMP"/diagnose-*.json out/diag/ || true
+      - uses: actions/upload-artifact@v6
+        with:
+          name: hyperdrive-diagnostics
+          path: out/diag/*.json
+          if-no-files-found: warn
   cloud-contract:
     runs-on: ubuntu-latest
     timeout-minutes: 25

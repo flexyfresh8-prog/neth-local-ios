@@ -23,12 +23,23 @@
 // MLX_CHECK_REPORT names a JSON file for the results.
 //
 //   stack (original + offload): mmap reads, chunked stacked gather, plain cache
-//   lru:     segmented cache, per-expert decode matmuls, no prefetch
+//   lru:     segmented cache, no prefetch
 //   prefetch: lru + predictive prefetch (the Hyperdrive configuration)
+//   prefetch-nocache: prefetch with F_NOCACHE reads
+//   per-expert, per-expert-prefetch: the same with one matmul per expert in
+//     every decode step instead of the stacked gather -- experimental, not
+//     in "all": on the Metal runner its reply differed from the resident
+//     one's (see MLX_CHECK_DIAGNOSE).
 //
 // Configuration overrides: MLX_CHECK_IO (pread, preadNoCache, mmap),
-// MLX_CHECK_PREFETCH (0/1), MLX_CHECK_VERIFY (1 builds and verifies
-// checksums), MLX_CHECK_CACHE_BYTES, MLX_CHECK_CHUNK_BYTES.
+// MLX_CHECK_PER_EXPERT (the per-expert limit), MLX_CHECK_PREFETCH (0/1),
+// MLX_CHECK_VERIFY (1 builds and verifies checksums), MLX_CHECK_CACHE_BYTES,
+// MLX_CHECK_CHUNK_BYTES.
+//
+// MLX_CHECK_DIAGNOSE=1: for the offloaded model, computes one expert of
+// every projection three ways (per-expert matmul, stacked gather matmul,
+// dequantized reference) on a deterministic input and prints the
+// differences; MLX_CHECK_DIAGNOSE_REPORT names a JSON file.
 //
 // The numbers come from the machine running the check. The CI runner is an
 // Apple silicon Mac; they are not A16 measurements unless the check ran on
@@ -73,9 +84,11 @@ struct Configuration {
 
 let offloadConfigurations: [Configuration] = [
     Configuration(name: "stack", title: "original + offload", offload: true, prefetch: false, io: "mmap", perExpertLimit: 0),
-    Configuration(name: "lru", title: "hyperdrive lru", offload: true, prefetch: false, io: "pread", perExpertLimit: 32),
-    Configuration(name: "prefetch", title: "lru + prefetch", offload: true, prefetch: true, io: "pread", perExpertLimit: 32),
-    Configuration(name: "prefetch-nocache", title: "lru + prefetch, uncached reads", offload: true, prefetch: true, io: "preadNoCache", perExpertLimit: 32),
+    Configuration(name: "lru", title: "hyperdrive lru", offload: true, prefetch: false, io: "pread", perExpertLimit: 0),
+    Configuration(name: "prefetch", title: "lru + prefetch", offload: true, prefetch: true, io: "pread", perExpertLimit: 0),
+    Configuration(name: "prefetch-nocache", title: "lru + prefetch, uncached reads", offload: true, prefetch: true, io: "preadNoCache", perExpertLimit: 0),
+    Configuration(name: "per-expert", title: "hyperdrive lru, one matmul per expert (experimental)", offload: true, prefetch: false, io: "pread", perExpertLimit: 32),
+    Configuration(name: "per-expert-prefetch", title: "lru + prefetch, one matmul per expert (experimental)", offload: true, prefetch: true, io: "pread", perExpertLimit: 32),
 ]
 let residentConfiguration = Configuration(
     name: "resident", title: "original", offload: false, prefetch: false, io: "", perExpertLimit: 0)
@@ -108,7 +121,7 @@ func options(_ configuration: Configuration) -> MlxHyperdriveOptions {
     options.prefetch = configuration.prefetch
     options.ioMode = IOMode(rawValue: variable("MLX_CHECK_IO") ?? configuration.io) ?? .pread
     if let prefetch = variable("MLX_CHECK_PREFETCH") { options.prefetch = prefetch != "0" }
-    options.perExpertLimit = configuration.perExpertLimit
+    options.perExpertLimit = number("MLX_CHECK_PER_EXPERT", configuration.perExpertLimit)
     options.verifyChecksums = flag("MLX_CHECK_VERIFY")
     return options
 }
@@ -356,6 +369,32 @@ do {
         exit(0)
     }
 
+    if flag("MLX_CHECK_DIAGNOSE") {
+        let (engine, summary) = try await load(offloadConfigurations[1])
+        guard summary.storage.active else { throw MlxError.unsupportedModel("storage offload did not engage") }
+        var document: [[String: Any]] = []
+        for rows in [1, 4] {
+            for diagnosis in try engine.diagnoseProjections(expert: 0, rows: rows) {
+                print("diagnosis: \(diagnosis)")
+                document.append([
+                    "path": diagnosis.path, "weight_shape": diagnosis.weightShape, "rows": diagnosis.rows,
+                    "scale": Double(diagnosis.scale), "per_expert": Double(diagnosis.perExpert),
+                    "stacked": Double(diagnosis.stacked), "between": Double(diagnosis.between),
+                ])
+            }
+        }
+        let worst = document.reduce(0.0) { max($0, ($1["per_expert"] as! Double)) }
+        print(String(format: "mlx-check diagnosis done: worst per-expert difference %.3g", worst))
+        if let path = variable("MLX_CHECK_DIAGNOSE_REPORT") {
+            var details = reportDocument
+            details["projections"] = document
+            let data = try JSONSerialization.data(withJSONObject: details, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: URL(fileURLWithPath: path))
+            print("diagnosis report: \(path)")
+        }
+        exit(0)
+    }
+
     let engine = MlxEngine()
     let loaded = try await engine.load(directory: directory)
     print("loaded: \(loaded.architecture)")
@@ -382,7 +421,8 @@ do {
             print("storage offload (\(configuration.name), \(configuration.title)): \(offloaded.storage.projections) projections, "
                 + "\(offloaded.storage.experts) experts, \(offloaded.storage.architecture), cold \(offloaded.storage.coldBytes >> 20) MB, "
                 + "resident \(offloaded.storage.hotBytes >> 20) MB, bias \(offloaded.storage.biasBytes >> 10) KB, "
-                + "cache \(offloaded.storage.cacheBytes >> 20) MB, \(offloaded.storage.ioMode), prefetch \(offloaded.storage.prefetch)")
+                + "cache \(offloaded.storage.cacheBytes >> 20) MB, \(offloaded.storage.ioMode), prefetch \(offloaded.storage.prefetch), "
+                + "per-expert limit \(options(configuration).perExpertLimit)")
             let fromStorage = try await generate(offloadedEngine, greedy: true)
             if let stats = offloadedEngine.hyperdriveStats() {
                 print("hyperdrive: \(stats.hits) hits (\(stats.prefetchHits) prefetched), \(stats.misses) misses, "

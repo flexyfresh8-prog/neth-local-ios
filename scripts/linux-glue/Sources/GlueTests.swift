@@ -408,6 +408,9 @@ final class GlueTests: XCTestCase {
     private func offload(_ spec: Spec, url: URL, model: FakeModel, verify: Bool = true) throws {
         var options = HyperdriveOptions()
         options.verifyChecksums = verify
+        // Off by default on Metal; the CPU backend still checks the opt-in
+        // per-expert path: decode and batch below go one matmul per expert.
+        options.perExpertLimit = 32
         ExpertStorage.shared.configure(mode: .on, chunkBytes: 3 * 1024, options: options)
         let namespaces = try ExpertStorage.shared.prepare(model: model, urls: [url], quantizing: false)
         XCTAssertFalse(namespaces.isEmpty)

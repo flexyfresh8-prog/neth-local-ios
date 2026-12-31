@@ -210,6 +210,41 @@ public struct MlxVerification: Sendable, Equatable {
     }
 }
 
+/// How far apart the ways of computing one expert's projection are on the
+/// loaded model's tensors: the per-expert matmul (the experimental decode
+/// path), the gather matmul over the same expert stacked (the verified
+/// path) and the dequantized matmul of reference.
+public struct MlxProjectionDiagnosis: Sendable, Equatable, CustomStringConvertible {
+    /// The projection, e.g. "model.layers.0.mlp.experts.gate_proj".
+    public let path: String
+    public let weightShape: [Int]
+    /// Rows of the input each result was computed for.
+    public let rows: Int
+    /// Largest absolute value of the reference result.
+    public let scale: Float
+    /// Largest absolute difference between the per-expert matmul and the reference.
+    public let perExpert: Float
+    /// Largest absolute difference between the stacked gather matmul and the reference.
+    public let stacked: Float
+    /// Largest absolute difference between the two storage paths.
+    public let between: Float
+
+    public var description: String {
+        "\(path) \(weightShape) x \(rows) rows: per-expert vs reference \(perExpert), "
+            + "stacked vs reference \(stacked), per-expert vs stacked \(between); scale \(scale)"
+    }
+
+    init(_ diagnosis: ProjectionDiagnosis) {
+        path = diagnosis.path
+        weightShape = diagnosis.weightShape
+        rows = diagnosis.rows
+        scale = diagnosis.scale
+        perExpert = diagnosis.perExpert
+        stacked = diagnosis.stacked
+        between = diagnosis.between
+    }
+}
+
 public enum MlxRole: String, Sendable {
     case user
     case assistant
@@ -377,6 +412,12 @@ public final class MlxEngine: @unchecked Sendable {
     /// checksums recorded for it.
     public func verifyExperts(progress: (@Sendable (Int, Int) -> Void)? = nil) async throws -> MlxVerification {
         MlxVerification(try ExpertStorage.shared.verifyExperts(progress: progress))
+    }
+
+    /// Computes expert `expert` of every projection of the loaded model
+    /// three ways (see ``MlxProjectionDiagnosis``); for the engine check.
+    public func diagnoseProjections(expert: Int = 0, rows: Int = 1) throws -> [MlxProjectionDiagnosis] {
+        try ExpertStorage.shared.diagnoseProjections(expert: expert, rows: rows).map(MlxProjectionDiagnosis.init)
     }
 
     /// Loads a model. A mixture-of-experts model whose routed experts do not

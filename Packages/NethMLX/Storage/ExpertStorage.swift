@@ -48,10 +48,13 @@ public struct HyperdriveOptions: Sendable, Equatable {
     /// Verify every expert against per-tensor checksums. The first load of a
     /// model reads its experts once to build the index.
     public var verifyChecksums = false
-    /// Calls routing to at most this many distinct experts compute one matmul
-    /// per expert over the cached arrays, which reads each weight once.
-    /// Larger calls (prefill) stack chunks of experts for the gather matmul.
-    public var perExpertLimit = 32
+    /// Experimental on Metal: calls routing to at most this many distinct
+    /// experts (every decode step) compute one matmul per expert over the
+    /// cached arrays instead of stacking them for the gather matmul. The
+    /// path matched the resident model on the Linux CPU backend but not on
+    /// the Metal runner, so it is off (0) until the difference is found and
+    /// fixed; 0 always stacks chunks of experts, which is verified.
+    public var perExpertLimit = 0
     /// Segments, thresholds and pins of the expert cache.
     public var cache = CachePolicy()
 
@@ -444,8 +447,8 @@ public final class ExpertStorage: @unchecked Sendable {
         _ weights: [String: MLXArray], quantization: BaseConfiguration.PerLayerQuantization?,
         to model: BaseLanguageModel
     ) throws {
-        let (plan, engine, store) = lock.withLock { (self.plan, self.engine, self.store) }
-        guard let plan, let engine, let store else { return }
+        let (plan, _, store) = lock.withLock { (self.plan, self.engine, self.store) }
+        guard let plan, let store else { return }
         // Convert the resident layers the checkpoint quantized, exactly as the
         // regular loader does. The expert projections have no scales in
         // `weights`, so they stay untouched until replaced below.
@@ -745,5 +748,100 @@ extension ChecksumIndex {
         }
         let digest = String(format: "%016llx", hasher.finalize())
         return "experts-\(store.names.count)files-\(digest).json"
+    }
+}
+
+/// One projection's result three ways, for the engine check.
+public struct ProjectionDiagnosis: Sendable, Equatable {
+    /// The projection, e.g. "model.layers.0.mlp.experts.gate_proj".
+    public let path: String
+    public let weightShape: [Int]
+    public let rows: Int
+    /// Largest absolute value of the reference result.
+    public let scale: Float
+    /// Largest absolute difference between the per-expert matmul (the
+    /// experimental decode path) and the reference.
+    public let perExpert: Float
+    /// Largest absolute difference between the gather matmul over the same
+    /// expert stacked (the verified path) and the reference.
+    public let stacked: Float
+    /// Largest absolute difference between the two storage paths.
+    public let between: Float
+
+    public init(
+        path: String, weightShape: [Int], rows: Int, scale: Float, perExpert: Float,
+        stacked: Float, between: Float
+    ) {
+        self.path = path
+        self.weightShape = weightShape
+        self.rows = rows
+        self.scale = scale
+        self.perExpert = perExpert
+        self.stacked = stacked
+        self.between = between
+    }
+}
+
+extension ExpertStorage {
+    /// Computes expert `expert` of every projection on a deterministic input
+    /// three ways, on whatever device MLX evaluates on: with the per-expert
+    /// matmul (the experimental decode path), with the gather matmul over
+    /// that one stacked expert (the verified path) and with the matmul of
+    /// its dequantized weights (the reference). The reported differences
+    /// locate a numerical problem between the paths on real tensors.
+    func diagnoseProjections(expert: Int, rows: Int, dtype: DType = .bfloat16) throws -> [ProjectionDiagnosis] {
+        let plan = lock.withLock { self.plan }
+        guard let plan else { throw ExpertStorageError.unsupported("no model is offloaded") }
+        var result: [ProjectionDiagnosis] = []
+        for group in plan.groups {
+            let unit = ExpertUnit(group: group.id, expert: min(max(0, expert), group.experts - 1))
+            guard let tensors = try acquire([unit])[unit] else {
+                throw ExpertStorageError.corrupt("\(unit) was not loaded")
+            }
+            for layout in group.projections {
+                let inputs = layout.inputDims
+                let x = ((MLX.arange(0, rows * inputs, dtype: .float32) * 0.37).sin() * 3)
+                    .reshaped([rows, inputs]).asType(dtype)
+                let routes = MLXArray.zeros([rows], dtype: .uint32)
+                let weight = try tensors.weight(layout)
+                let perExpert: MLXArray
+                let stackedResult: MLXArray
+                let reference: MLXArray
+                if let quantization = layout.quantization {
+                    let (_, scales, biases) = try tensors.quantized(layout)
+                    perExpert = MLX.quantizedMM(
+                        x, weight, scales: scales, biases: biases, transpose: true,
+                        groupSize: quantization.groupSize, bits: quantization.bits, mode: quantization.mode.mlx)
+                    stackedResult = MLX.gatherQuantizedMM(
+                        x, MLX.stacked([weight]), scales: MLX.stacked([scales]),
+                        biases: biases.map { MLX.stacked([$0]) }, rhsIndices: routes, transpose: true,
+                        groupSize: quantization.groupSize, bits: quantization.bits, mode: quantization.mode.mlx)
+                    let dequantized = MLX.dequantized(
+                        weight, scales: scales, biases: biases, groupSize: quantization.groupSize,
+                        bits: quantization.bits, mode: quantization.mode.mlx)
+                    reference = x.matmul(dequantized.swappedAxes(-1, -2))
+                } else {
+                    let transposed = weight.swappedAxes(-1, -2)
+                    perExpert = x.matmul(transposed)
+                    stackedResult = MLX.gatherMM(x, MLX.stacked([transposed]), rhsIndices: routes)
+                    reference = perExpert
+                }
+                let scale = reference.asType(.float32).flattened().asArray(Float.self)
+                    .reduce(0) { max($0, abs($1)) }
+                result.append(ProjectionDiagnosis(
+                    path: "\(group.path).\(layout.projection)", weightShape: layout.weightShape, rows: rows,
+                    scale: scale, perExpert: Self.difference(perExpert, reference),
+                    stacked: Self.difference(stackedResult, reference),
+                    between: Self.difference(perExpert, stackedResult)))
+            }
+        }
+        return result
+    }
+
+    /// Largest absolute difference of two arrays, compared in float32.
+    static func difference(_ a: MLXArray, _ b: MLXArray) -> Float {
+        let left = a.asType(.float32).flattened().asArray(Float.self)
+        let right = b.asType(.float32).flattened().asArray(Float.self)
+        return zip(left, right).reduce(0) { max($0, abs($1.0 - $1.1)) }
     }
 }
