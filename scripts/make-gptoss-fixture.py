@@ -57,7 +57,13 @@ class Safetensors:
     def __init__(self) -> None:
         self.tensors: dict[str, tuple[str, list[int], np.ndarray]] = {}
 
+    WIDTHS = {"U8": 1, "U16": 2, "I16": 2, "F16": 2, "BF16": 2, "U32": 4, "I32": 4, "F32": 4}
+
     def add(self, name: str, dtype: str, shape: list[int], data: np.ndarray) -> None:
+        # MLX validates the header against the byte count: a tensor written
+        # wider than its dtype (a float64 left as "F32") is rejected on load.
+        expected = int(np.prod(shape)) * self.WIDTHS[dtype]
+        assert data.nbytes == expected, (name, dtype, shape, data.dtype, data.nbytes, expected)
         self.tensors[name] = (dtype, shape, np.ascontiguousarray(data))
 
     def write(self, path: Path) -> None:
@@ -107,7 +113,7 @@ def main() -> None:
         linear(f"{attention}.k_proj", KV_HEADS * HEAD_DIM, HIDDEN)
         linear(f"{attention}.v_proj", KV_HEADS * HEAD_DIM, HIDDEN)
         linear(f"{attention}.o_proj", HIDDEN, HEADS * HEAD_DIM)
-        weights.add(f"{attention}.sinks", "F32", [HEADS], rng.standard_normal(HEADS) * 0.1)
+        weights.add(f"{attention}.sinks", "F32", [HEADS], (rng.standard_normal(HEADS) * 0.1).astype(np.float32))
         for norm in ("input_layernorm", "post_attention_layernorm"):
             weights.add(f"{prefix}.{norm}.weight", "BF16", [HIDDEN], bf16_tensor(HIDDEN))
         linear(f"{prefix}.mlp.router", EXPERTS, HIDDEN)
