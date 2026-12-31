@@ -202,6 +202,12 @@ public final class MlxEngine: @unchecked Sendable {
             contextLength: context, parameterBytes: weights)
     }
 
+    /// Frees caches under memory pressure and keeps the model loaded.
+    public func trimMemory() {
+        ExpertStorage.shared.trim()
+        Memory.clearCache()
+    }
+
     public func loadedSummary() -> MlxModelSummary? {
         state.withLock { $0.summary }
     }

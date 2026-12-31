@@ -37,6 +37,10 @@ final class MlxLocalEngine: @unchecked Sendable {
         MlxEngine.summarize(directory: directory)
     }
 
+    func trimMemory() {
+        runtime.trimMemory()
+    }
+
     func unload() {
         loadedURL = nil
         runtime.unload()

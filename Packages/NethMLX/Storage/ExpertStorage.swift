@@ -244,6 +244,15 @@ final class ExpertCache: @unchecked Sendable {
         }
     }
 
+    /// Drops every cached expert and halves the budget.
+    func shrink() {
+        lock.withLock {
+            budget /= 2
+            entries.removeAll()
+            used = 0
+        }
+    }
+
     func removeAll() {
         lock.withLock {
             entries.removeAll()
@@ -335,6 +344,11 @@ public final class ExpertStorage: @unchecked Sendable {
             if cacheBytes > 0 { self.cacheBytes = cacheBytes }
             if chunkBytes > 0 { self.chunkBytes = chunkBytes }
         }
+    }
+
+    /// Gives memory back without unloading; experts are re-read when needed.
+    public func trim() {
+        cache.shrink()
     }
 
     /// Releases the files and cached experts of the previous model.
@@ -698,7 +712,9 @@ public final class StorageQuantizedSwitchLinear: QuantizedSwitchLinear, @uncheck
                 bits: bits,
                 mode: mode,
                 sortedIndices: false)
-            output = output.map { $0 + result } ?? result
+            let sum = output.map { $0 + result } ?? result
+            if chunk.count < order.count { MLX.eval(sum) }
+            output = sum
             start += chunk.count
         }
         return output ?? MLXArray()
@@ -739,7 +755,9 @@ public final class StorageSwitchLinear: SwitchLinear, @unchecked Sendable {
                 x, local.weights.swappedAxes(-1, -2),
                 rhsIndices: MLXArray(routes).reshaped(indices.shape),
                 sortedIndices: false)
-            output = output.map { $0 + result } ?? result
+            let sum = output.map { $0 + result } ?? result
+            if chunk.count < order.count { MLX.eval(sum) }
+            output = sum
             start += chunk.count
         }
         return output ?? MLXArray()
