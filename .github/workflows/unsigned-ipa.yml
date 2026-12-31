@@ -10,28 +10,28 @@ permissions:
 
 jobs:
   hyperdrive-core:
-    # The storage-backed expert engine is pure Swift: its tests run on Linux.
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The storage-backed expert engine is pure Swift: its tests run on Linux,
+    # in the official Swift image (the runner images change too fast for a
+    # setup action to track), and so does the glue check, which builds MLX.
+    runs-on: ubuntu-24.04
+    container: swift:6.2
+    timeout-minutes: 60
     steps:
+      - name: Install the check's system dependencies
+        run: apt-get update -qq && apt-get install -y -qq liblapack-dev libblas-dev gfortran python3
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: swift-actions/setup-swift@v2
-        with:
-          swift-version: '6.2'
       - name: Test the expert engine
         working-directory: Packages/HyperdriveCore
         run: swift test
       - name: Build MLX from source and test the storage glue on the CPU backend
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq liblapack-dev libblas-dev gfortran
-          bash scripts/check-glue-linux.sh "$RUNNER_TEMP/glue"
+        run: bash scripts/check-glue-linux.sh "$RUNNER_TEMP/glue"
   build:
     # The MLX 0.33.1 frameworks are built with the Xcode 27 toolchain
     # (Swift 6.4); the xcode-27 image is the first to carry it.
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
         with:
