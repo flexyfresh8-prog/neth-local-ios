@@ -383,15 +383,16 @@ func compare(
         XCTAssertEqual(got.shape, wanted.shape, "\(spec.name) \(name) \(label)", file: file, line: line)
         XCTAssertLessThan(difference, 0.05, "\(spec.name) \(name) \(label): outputs differ", file: file, line: line)
         XCTAssertTrue(difference.isFinite, "\(spec.name) \(name) \(label): NaN output", file: file, line: line)
-        // The model gather-sorts any call with 64 routes or more: x then has
-        // one row per route, in expert-sorted order, and the router output is
-        // flat. The resident module receives the same call.
+        // The model gather-sorts any call with 64 routes or more (gatherSort:
+        // x flattened to [routes, 1, inputs] and gathered in expert-sorted
+        // order): x then has one row per route and the router output is flat.
+        // The resident module receives the same call.
         if routes.tokens * routes.topK >= 64, let reference {
             let expertIds = idx.flattened().asType(.uint32).asArray(UInt32.self)
             let order = (0 ..< expertIds.count).sorted { (expertIds[$0], $0) < (expertIds[$1], $1) }
             let sortedX = MLX.take(
                 x.reshaped([-1, widths[name]!]), MLXArray(order.map { UInt32($0 / routes.topK) }), axis: 0
-            ).reshaped([expertIds.count, 1, 1, widths[name]!])
+            ).reshaped([expertIds.count, 1, widths[name]!])
             let sortedIdx = MLXArray(order.map { Int(expertIds[$0]) })
             let sortedGot = storage_.callAsFunction(sortedX, sortedIdx, sortedIndices: true)
             let sortedWanted = reference.model.layers[0].mlp.experts.projections.first { $0.0 == name }!.1
