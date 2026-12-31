@@ -32,7 +32,9 @@ INTERMEDIATE = 64
 VOCAB = 96
 SLIDING_WINDOW = 16
 
-SPECIALS = ["<unk>", "<|start|>", "<|end|>", "<|return|>", "<|channel|>", "<|message|>", "<|call|>", "<pad>"]
+# The unknown token is the BERT tokenizer's hard-coded "[UNK]"; the rest
+# are the Harmony control tokens of a real GPT-OSS vocabulary.
+SPECIALS = ["[UNK]", "<|start|>", "<|end|>", "<|return|>", "<|channel|>", "<|message|>", "<|call|>", "<pad>"]
 WORDS = [
     "name", "three", "colors", "and", "stop", "the", "a", "of", "red", "green", "blue", "yellow",
     "are", "is", "in", "on", "to", "it", "color", "colors", "color.", "light", "dark", "sky",
@@ -131,10 +133,11 @@ def main() -> None:
             weights.add(f"{base}.bias", "BF16", [EXPERTS, outputs], bf16_tensor(EXPERTS, outputs))
     weights.add("model.norm.weight", "BF16", [HIDDEN], bf16_tensor(HIDDEN))
     linear("lm_head", VOCAB, HIDDEN, bias=False)
-    # Greedy decoding must not end the synthetic reply early: the head's rows
-    # for the control tokens (<|return|>, <|call|> ...) are zero, so their
-    # logit is 0 -- below the winning word at every step, as the largest of
-    # the word logits is positive unless all of them are (a 2^-88 chance).
+    # Greedy decoding must not end or blank the synthetic reply early: the
+    # head's rows for the control tokens ([UNK], <|return|>, <|call|> ...) are
+    # zero, so their logit is 0 -- below the winning word at every step, as
+    # the largest of the word logits is positive unless all of them are (a
+    # 2^-88 chance).
     head = weights.tensors["lm_head.weight"][2]
     head[: len(SPECIALS)] = 0
     weights.write(args.destination / "model.safetensors")
@@ -165,21 +168,24 @@ def main() -> None:
     vocabulary = SPECIALS + WORDS
     assert len(vocabulary) <= VOCAB, (len(vocabulary), VOCAB)
     vocabulary += [f"<|t{index}|>" for index in range(VOCAB - len(vocabulary))]
+    # A BERT (WordPiece) tokenizer over whole words: swift-transformers
+    # reads it without merges, and a word of the vocabulary is one token.
     tokenizer = {
         "version": "1.0",
         "truncation": None,
         "padding": None,
         "added_tokens": [],
         "normalizer": None,
-        "pre_tokenizer": {"type": "Whitespace"},
+        "pre_tokenizer": None,
         "post_processor": None,
         "decoder": None,
-        "model": {"type": "WordLevel", "unk_token": "<unk>", "vocab": {token: index for index, token in enumerate(vocabulary)}},
+        "model": {"type": "WordPiece", "unk_token": "[UNK]", "vocab": {token: index for index, token in enumerate(vocabulary)}},
     }
     (args.destination / "tokenizer.json").write_text(json.dumps(tokenizer, indent=2) + "\n")
     (args.destination / "tokenizer_config.json").write_text(json.dumps({
-        "tokenizer_class": "PreTrainedTokenizerFast",
-        "unk_token": "<unk>",
+        "tokenizer_class": "BertTokenizer",
+        "do_lower_case": True,
+        "unk_token": "[UNK]",
         "eos_token": "<|return|>",
         "pad_token": "<pad>",
         "chat_template": (
