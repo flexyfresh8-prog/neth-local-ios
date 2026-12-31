@@ -86,8 +86,43 @@ jobs:
           MLX_CHECK_BENCH=1 MLX_CHECK_TRIALS=3 MLX_CHECK_TOKENS=96 \
             MLX_CHECK_REPORT="$RUNNER_TEMP/bench-olmoe.json" \
             Packages/NethMLX/.build/release/mlx-check "$moe" "Name three colors and stop."
+          # The same with a 256 MB cache, a tenth of OLMoE's experts: the
+          # configuration in which hit rate, SSD bytes per token and prefetch
+          # accuracy are the deciding numbers.
+          MLX_CHECK_BENCH=1 MLX_CHECK_TRIALS=3 MLX_CHECK_TOKENS=96 \
+            MLX_CHECK_CACHE_BYTES=268435456 MLX_CHECK_REPORT="$RUNNER_TEMP/bench-olmoe-cache256mb.json" \
+            Packages/NethMLX/.build/release/mlx-check "$moe" "Name three colors and stop."
           mkdir -p out/bench
           cp "$RUNNER_TEMP"/bench-*.json out/bench/
+      # The per-expert decode matmul is experimental: on this runner its reply
+      # differs from the resident model's, so it is off by default and these
+      # runs record where the difference is (the tensors three ways) without
+      # gating the build, which only ships the verified stacked path.
+      - name: Diagnose the experimental per-expert matmul path (does not gate the build)
+        continue-on-error: true
+        run: |
+          mkdir -p out/diag
+          check=Packages/NethMLX/.build/release/mlx-check
+          moe="$RUNNER_TEMP/mlx-check-moe"
+          MLX_CHECK_STORAGE=1 MLX_CHECK_CHUNK_BYTES=5242880 MLX_CHECK_CONFIGS=per-expert,per-expert-prefetch \
+            "$check" "$moe" "Name three colors and stop." \
+            || echo "EXPERIMENTAL: the per-expert run did not match the resident reply (exit $?)"
+          MLX_CHECK_STORAGE=1 MLX_CHECK_CONFIGS=per-expert MLX_CHECK_IO=mmap \
+            "$check" "$moe" "Name three colors and stop." \
+            || echo "EXPERIMENTAL: the per-expert run with mmap reads did not match the resident reply (exit $?)"
+          MLX_CHECK_DIAGNOSE=1 MLX_CHECK_DIAGNOSE_REPORT="$RUNNER_TEMP/diagnose-olmoe.json" \
+            "$check" "$moe" || echo "EXPERIMENTAL: the OLMoE diagnosis did not complete (exit $?)"
+          for variant in mxfp4 affine; do
+            MLX_CHECK_DIAGNOSE=1 MLX_CHECK_DIAGNOSE_REPORT="$RUNNER_TEMP/diagnose-gptoss-$variant.json" \
+              "$check" "$RUNNER_TEMP/gptoss-$variant" \
+              || echo "EXPERIMENTAL: the GPT-OSS $variant diagnosis did not complete (exit $?)"
+          done
+          cp "$RUNNER_TEMP"/diagnose-*.json out/diag/ || true
+      - uses: actions/upload-artifact@v6
+        with:
+          name: hyperdrive-diagnostics
+          path: out/diag/*.json
+          if-no-files-found: warn
       - name: Build and verify iPad packages
         run: bash scripts/build-ipa.sh
       - uses: actions/upload-artifact@v6
@@ -104,35 +139,6 @@ jobs:
             out/NethLocal.entitlements
           if-no-files-found: error
           compression-level: 0
-      # The per-expert decode matmul is experimental: on this runner its reply
-      # differs from the resident model's, so it is off by default and these
-      # runs record where the difference is (the tensors three ways) without
-      # gating the build, which only ships the verified stacked path.
-      - name: Diagnose the experimental per-expert matmul path (does not gate the build)
-        continue-on-error: true
-        run: |
-          mkdir -p out/diag
-          check=Packages/NethMLX/.build/release/mlx-check
-          moe="$RUNNER_TEMP/mlx-check-moe"
-          MLX_CHECK_STORAGE=1 MLX_CHECK_CHUNK_BYTES=5242880 MLX_CHECK_CONFIGS=per-expert,per-expert-prefetch \
-            "$check" "$moe" "Name three colors and stop." \
-            || echo "EXPERIMENTAL: the per-expert reply differs from the resident reply"
-          MLX_CHECK_STORAGE=1 MLX_CHECK_CONFIGS=per-expert MLX_CHECK_IO=mmap \
-            "$check" "$moe" "Name three colors and stop." \
-            || echo "EXPERIMENTAL: the per-expert reply differs from the resident reply (mmap reads)"
-          MLX_CHECK_DIAGNOSE=1 MLX_CHECK_DIAGNOSE_REPORT="$RUNNER_TEMP/diagnose-olmoe.json" \
-            "$check" "$moe" || echo "EXPERIMENTAL: the OLMoE diagnosis did not complete"
-          for variant in mxfp4 affine; do
-            MLX_CHECK_DIAGNOSE=1 MLX_CHECK_DIAGNOSE_REPORT="$RUNNER_TEMP/diagnose-gptoss-$variant.json" \
-              "$check" "$RUNNER_TEMP/gptoss-$variant" \
-              || echo "EXPERIMENTAL: the GPT-OSS $variant diagnosis did not complete"
-          done
-          cp "$RUNNER_TEMP"/diagnose-*.json out/diag/ || true
-      - uses: actions/upload-artifact@v6
-        with:
-          name: hyperdrive-diagnostics
-          path: out/diag/*.json
-          if-no-files-found: warn
   cloud-contract:
     runs-on: ubuntu-latest
     timeout-minutes: 25

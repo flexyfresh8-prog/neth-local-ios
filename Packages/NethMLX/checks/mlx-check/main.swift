@@ -10,7 +10,8 @@
 //   storage, in every configuration of MLX_CHECK_CONFIGS (default
 //   "stacked,lru,prefetch"; "all" selects every offload configuration), and
 //   must produce the same greedy reply as the resident model, token for
-//   token. MLX_CHECK_CHUNK_BYTES bounds the experts stacked at once.
+//   token. MLX_CHECK_CHUNK_BYTES bounds the experts stacked at once (0, the
+//   default: the engine's own 256 MB, as the app runs).
 // - MLX_CHECK_VERIFY=1: every expert on storage is read once and compared
 //   with per-tensor checksums.
 //
@@ -66,7 +67,7 @@ func number(_ name: String, _ fallback: Int) -> Int { Int(variable(name) ?? "") 
 
 let checkStorage = flag("MLX_CHECK_STORAGE")
 let bench = flag("MLX_CHECK_BENCH")
-let chunkBytes = number("MLX_CHECK_CHUNK_BYTES", 1_048_576)
+let chunkBytes = number("MLX_CHECK_CHUNK_BYTES", 0)
 let trials = max(1, number("MLX_CHECK_TRIALS", 3))
 let tokens = max(8, number("MLX_CHECK_TOKENS", 128))
 let hasGPU = MTLCreateSystemDefaultDevice() != nil
