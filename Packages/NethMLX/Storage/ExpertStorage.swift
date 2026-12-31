@@ -471,7 +471,7 @@ public final class ExpertStorage: @unchecked Sendable {
             }
             biases[path] = try Self.residentBias(info, store: store)
         }
-        MLX.eval(Array(biases.values))
+        try withError { MLX.eval(Array(biases.values)) }
 
         let replacements: [(String, Module)] = model.leafModules().flattened().compactMap { path, module in
             guard module is SwitchLinear, let (group, layout) = plan.projection(at: path) else { return nil }
@@ -530,12 +530,33 @@ public final class ExpertStorage: @unchecked Sendable {
     /// position among them, and the routes as valid expert ids (a router
     /// never emits one out of range; an index beyond the last expert would
     /// read past every tensor). Evaluates the router output.
-    func routing(_ indices: MLXArray, experts: Int) -> (order: [Int], slots: [Int], topK: Int, tokens: Int, ids: MLXArray) {
-        let raw = indices.flattened().asType(.uint32).asArray(UInt32.self)
+    func routing(_ indices: MLXArray, experts: Int) throws -> (order: [Int], slots: [Int], topK: Int, tokens: Int, ids: MLXArray) {
+        // Under a handler, and never because of an earlier read: MLX stores a
+        // failed task's error on its stream until the next evaluation checks
+        // it, and the router output is a plain graph -- if this evaluation
+        // throws, it is that stale error; clear it and evaluate once more.
+        var raw: [UInt32] = []
+        do {
+            try Self.evaluateRoutes(indices, into: &raw)
+        } catch {
+            ExpertReader.drain()
+            do {
+                try Self.evaluateRoutes(indices, into: &raw)
+            } catch {
+                throw ExpertStorageError.corrupt(
+                    "the router output could not be evaluated: \(error.localizedDescription)")
+            }
+        }
         let topK = max(1, indices.shape.last ?? 1)
         let (order, slots) = Routing.slots(raw, experts: experts)
         let ids = MLXArray(raw.map { Int(min($0, UInt32(experts - 1))) }).asType(.uint32).reshaped(indices.shape)
         return (order, slots, topK, raw.count / topK, ids)
+    }
+
+    private static func evaluateRoutes(_ indices: MLXArray, into raw: inout [UInt32]) throws {
+        try withError { _ in
+            raw = indices.flattened().asType(.uint32).asArray(UInt32.self)
+        }
     }
 
     /// Records the routes of a pass and schedules the reads they predict.
@@ -550,7 +571,7 @@ public final class ExpertStorage: @unchecked Sendable {
         _ x: MLXArray, _ indices: MLXArray, group: ExpertGroup, layout: ProjectionLayout
     ) -> (MLXArray, MLXArray) {
         do {
-            let (order, slots, topK, tokens, ids) = routing(indices, experts: group.experts)
+            let (order, slots, topK, tokens, ids) = try routing(indices, experts: group.experts)
             let result = try project(
                 x, indices: indices, order: order, slots: slots, topK: topK, tokens: tokens,
                 group: group, layout: layout)
@@ -851,24 +872,29 @@ extension ExpertStorage {
                     stackedResult = MLX.gatherMM(x, MLX.stacked([transposed]), rhsIndices: routes)
                     reference = perExpert
                 }
-                let scale = reference.asType(.float32).flattened().asArray(Float.self)
-                    .reduce(0) { max($0, abs($1)) }
                 result.append(ProjectionDiagnosis(
                     path: "\(group.path).\(layout.projection)", weightShape: layout.weightShape, rows: rows,
-                    scale: scale, perExpert: Self.difference(perExpert, reference),
-                    stacked: Self.difference(stackedResult, reference),
-                    between: Self.difference(perExpert, stackedResult),
-                    copied: copied.map { Self.difference($0, reference) } ?? 0,
-                    wide: wide.map { wide in Self.difference(wide, wideReference!) } ?? 0))
+                    scale: try Self.values(of: reference).reduce(0) { max($0, abs($1)) },
+                    perExpert: try Self.difference(perExpert, reference),
+                    stacked: try Self.difference(stackedResult, reference),
+                    between: try Self.difference(perExpert, stackedResult),
+                    copied: try copied.map { try Self.difference($0, reference) } ?? 0,
+                    wide: try wide.map { try Self.difference($0, wideReference!) } ?? 0))
             }
         }
         return result
     }
 
-    /// Largest absolute difference of two arrays, compared in float32.
-    static func difference(_ a: MLXArray, _ b: MLXArray) -> Float {
-        let left = a.asType(.float32).flattened().asArray(Float.self)
-        let right = b.asType(.float32).flattened().asArray(Float.self)
+    /// Largest absolute difference of two arrays, compared in float32,
+    /// under an error handler.
+    static func difference(_ a: MLXArray, _ b: MLXArray) throws -> Float {
+        let left = try values(of: a)
+        let right = try values(of: b)
         return zip(left, right).reduce(0) { max($0, abs($1.0 - $1.1)) }
+    }
+
+    /// The array's values in float32, evaluated under an error handler.
+    static func values(of array: MLXArray) throws -> [Float] {
+        try withError { array.asType(.float32).flattened().asArray(Float.self) }
     }
 }

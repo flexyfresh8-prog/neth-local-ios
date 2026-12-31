@@ -502,6 +502,11 @@ final class GlueTests: XCTestCase {
             guard case StorageError.shortRead(let detail) = error else { return XCTFail("\(error)") }
             XCTAssertTrue(detail.contains("while reading"), detail)
         }
+        // MLX keeps a failed task's error on its stream until the next
+        // evaluation checks it: the failed read must not leave its error
+        // behind for an evaluation that has no handler.
+        let one = MLXArray.ones([1], dtype: .uint8)
+        XCTAssertNoThrow(try withError { MLX.eval([MLX.add(one, one, stream: StreamOrDevice.cpu)]) })
     }
 
     func testLoaderVerifiesChecksumsAndDetectsACorruptedExpert() throws {

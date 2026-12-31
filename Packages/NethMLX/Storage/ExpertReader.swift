@@ -83,12 +83,45 @@ enum ExpertReader {
 
         let result = Self.values(arrays)
         do {
-            try withError { MLX.eval(Array(result.values)) }
+            try Self.evaluate(Array(result.values))
         } catch {
-            if let failure = box.firstFailure { throw failure }
-            throw error
+            // MLX stores a failed task's error on its stream and throws it from
+            // the next evaluation that checks the stream. An evaluation can
+            // therefore throw the error of an earlier read that was already
+            // handled (a failed speculative one, say): this reader did not
+            // fail, so clear the stream and evaluate once more.
+            let own = box.firstFailure
+            Self.drain()
+            if let own { throw own }
+            do {
+                try Self.evaluate(Array(result.values))
+            } catch {
+                if let failure = box.firstFailure { throw failure }
+                throw error
+            }
         }
         return result
+    }
+
+    /// Evaluates the arrays on their own stream, under an error handler.
+    private static func evaluate(_ arrays: [MLXArray]) throws {
+        try withError { MLX.eval(arrays) }
+    }
+
+    /// Clears the error a failed read left on the load's stream (MLX throws
+    /// it, once, from the next evaluation that checks the stream): tiny
+    /// evaluations on that stream under a handler, until one does not throw.
+    static func drain(attempts: Int = 16) {
+        let one = MLXArray.ones([1], dtype: .uint8)
+        for _ in 0 ..< attempts {
+            let probe = MLX.add(one, one, stream: StreamOrDevice.cpu)
+            do {
+                try withError { MLX.eval([probe]) }
+                return
+            } catch {
+                continue
+            }
+        }
     }
 
     /// Walks a string-to-array map the way mlx-swift's own loader does.
