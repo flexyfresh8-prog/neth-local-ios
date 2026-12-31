@@ -104,7 +104,7 @@ func configurations(_ list: String) -> [Configuration] {
 
 /// The hyperdrive options of a configuration, with the environment overrides.
 func options(_ configuration: Configuration) -> MlxHyperdriveOptions {
-    var options = HyperdriveOptions()
+    var options = MlxHyperdriveOptions()
     options.prefetch = configuration.prefetch
     options.ioMode = IOMode(rawValue: variable("MLX_CHECK_IO") ?? configuration.io) ?? .pread
     if let prefetch = variable("MLX_CHECK_PREFETCH") { options.prefetch = prefetch != "0" }
@@ -166,7 +166,7 @@ func statistics(_ values: [Double]) -> (median: Double, p95: Double) {
 func footprint() -> Int64 {
     #if canImport(Darwin)
     var info = task_vm_info_data_t()
-    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>)
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.stride)
     let result = withUnsafeMutablePointer(to: &info) {
         $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
             task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
@@ -198,7 +198,7 @@ func chip() -> String {
     sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0)
     var buffer = [CChar](repeating: 0, count: size)
     sysctlbyname("machdep.cpu.brand_string", &buffer, &size, nil, 0)
-    return String(cString: buffer)
+    return buffer.withUnsafeBufferPointer { $0.baseAddress.map { String(cString: $0) } ?? "unknown" }
     #else
     "unknown"
     #endif
@@ -209,7 +209,7 @@ func load(_ configuration: Configuration) async throws -> (MlxEngine, MlxModelSu
     let cacheBytes = Int64(variable("MLX_CHECK_CACHE_BYTES") ?? "") ?? 0
     let summary = try await engine.load(
         directory: directory, storage: configuration.offload ? .on : .off,
-        cacheBytes: cacheBytes, chunkBytes: chunkBytes, options: options(configuration))
+        cacheBytes: cacheBytes, chunkBytes: Int64(chunkBytes), options: options(configuration))
     return (engine, summary)
 }
 
@@ -258,7 +258,7 @@ struct Trial {
 }
 
 func benchmark(_ configuration: Configuration) async throws -> [Trial] {
-    let (engine, summary) = try load(configuration)
+    let (engine, summary) = try await load(configuration)
     defer { engine.unload() }
     if configuration.offload {
         guard summary.storage.active else {
