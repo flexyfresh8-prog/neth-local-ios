@@ -408,6 +408,11 @@ final class LocalChat: ObservableObject {
         run?.cancel()
     }
 
+    func trimMemory() {
+        mlx.trimMemory()
+        checkpointNotice = "Low memory: kept replying."
+    }
+
     func unload() {
         stop()
         engine.unload()

@@ -659,7 +659,10 @@ public final class ExpertStorage: @unchecked Sendable {
                 result = MLX.gatherMM(
                     x, local.weights.swappedAxes(-1, -2), rhsIndices: rhsIndices, sortedIndices: false)
             }
-            output = output.map { $0 + result } ?? result
+            let sum = output.map { $0 + result } ?? result
+            // Evaluate so this chunk's experts can be freed before the next.
+            if chunk.count < order.count { try withError { MLX.eval(sum) } }
+            output = sum
             start += chunk.count
         }
         return output ?? MLXArray.zeros(indices.shape + [1, layout.weightShape[0]], dtype: x.dtype)
