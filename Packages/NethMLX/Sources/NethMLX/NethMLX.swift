@@ -228,10 +228,16 @@ public struct MlxProjectionDiagnosis: Sendable, Equatable, CustomStringConvertib
     public let stacked: Float
     /// Largest absolute difference between the two storage paths.
     public let between: Float
+    /// The per-expert matmul once more, on freshly copied tensors.
+    public let copied: Float
+    /// The per-expert matmul with a float32 input (another kernel
+    /// specialization), against the reference for that input.
+    public let wide: Float
 
     public var description: String {
         "\(path) \(weightShape) x \(rows) rows: per-expert vs reference \(perExpert), "
-            + "stacked vs reference \(stacked), per-expert vs stacked \(between); scale \(scale)"
+            + "stacked vs reference \(stacked), per-expert vs stacked \(between), "
+            + "on copied tensors \(copied), with a float32 input \(wide); scale \(scale)"
     }
 
     init(_ diagnosis: ProjectionDiagnosis) {
@@ -242,6 +248,8 @@ public struct MlxProjectionDiagnosis: Sendable, Equatable, CustomStringConvertib
         perExpert = diagnosis.perExpert
         stacked = diagnosis.stacked
         between = diagnosis.between
+        copied = diagnosis.copied
+        wide = diagnosis.wide
     }
 }
 

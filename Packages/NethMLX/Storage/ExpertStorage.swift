@@ -767,10 +767,15 @@ public struct ProjectionDiagnosis: Sendable, Equatable {
     public let stacked: Float
     /// Largest absolute difference between the two storage paths.
     public let between: Float
+    /// The per-expert matmul once more, on freshly copied tensors.
+    public let copied: Float
+    /// The per-expert matmul with a float32 input, against the reference
+    /// computed with that input (another kernel specialization).
+    public let wide: Float
 
     public init(
         path: String, weightShape: [Int], rows: Int, scale: Float, perExpert: Float,
-        stacked: Float, between: Float
+        stacked: Float, between: Float, copied: Float, wide: Float
     ) {
         self.path = path
         self.weightShape = weightShape
@@ -779,6 +784,8 @@ public struct ProjectionDiagnosis: Sendable, Equatable {
         self.perExpert = perExpert
         self.stacked = stacked
         self.between = between
+        self.copied = copied
+        self.wide = wide
     }
 }
 
@@ -789,7 +796,9 @@ extension ExpertStorage {
     /// that one stacked expert (the verified path) and with the matmul of
     /// its dequantized weights (the reference). The reported differences
     /// locate a numerical problem between the paths on real tensors.
-    func diagnoseProjections(expert: Int, rows: Int, dtype: DType = .bfloat16) throws -> [ProjectionDiagnosis] {
+    public func diagnoseProjections(
+        expert: Int, rows: Int, dtype: DType = .bfloat16
+    ) throws -> [ProjectionDiagnosis] {
         let plan = lock.withLock { self.plan }
         guard let plan else { throw ExpertStorageError.unsupported("no model is offloaded") }
         var result: [ProjectionDiagnosis] = []
@@ -807,11 +816,22 @@ extension ExpertStorage {
                 let perExpert: MLXArray
                 let stackedResult: MLXArray
                 let reference: MLXArray
+                var copied: MLXArray?
+                var wide: MLXArray?
+                var wideReference: MLXArray?
                 if let quantization = layout.quantization {
                     let (_, scales, biases) = try tensors.quantized(layout)
-                    perExpert = MLX.quantizedMM(
-                        x, weight, scales: scales, biases: biases, transpose: true,
-                        groupSize: quantization.groupSize, bits: quantization.bits, mode: quantization.mode.mlx)
+                    func perExpertMatmul(_ input: MLXArray, _ w: MLXArray, _ s: MLXArray, _ b: MLXArray?) -> MLXArray {
+                        MLX.quantizedMM(
+                            input, w, scales: s, biases: b, transpose: true,
+                            groupSize: quantization.groupSize, bits: quantization.bits, mode: quantization.mode.mlx)
+                    }
+                    perExpert = perExpertMatmul(x, weight, scales, biases)
+                    // The same call on copies of the tensors: tells a tensor
+                    // (lazily filled, transferred) from the matmul apart.
+                    func ones(_ a: MLXArray) -> MLXArray { MLXArray.ones(a.shape, dtype: a.dtype) }
+                    copied = perExpertMatmul(
+                        x, weight * ones(weight), scales * ones(scales), biases.map { $0 * ones($0) })
                     stackedResult = MLX.gatherQuantizedMM(
                         x, MLX.stacked([weight]), scales: MLX.stacked([scales]),
                         biases: biases.map { MLX.stacked([$0]) }, rhsIndices: routes, transpose: true,
@@ -819,7 +839,12 @@ extension ExpertStorage {
                     let dequantized = MLX.dequantized(
                         weight, scales: scales, biases: biases, groupSize: quantization.groupSize,
                         bits: quantization.bits, mode: quantization.mode.mlx)
-                    reference = x.matmul(dequantized.swappedAxes(-1, -2))
+                    let transposed = dequantized.swappedAxes(-1, -2)
+                    reference = x.matmul(transposed)
+                    // A float32 input selects another specialization of the kernel.
+                    let input32 = x.asType(.float32)
+                    wide = perExpertMatmul(input32, weight, scales, biases)
+                    wideReference = input32.matmul(transposed)
                 } else {
                     let transposed = weight.swappedAxes(-1, -2)
                     perExpert = x.matmul(transposed)
@@ -832,7 +857,9 @@ extension ExpertStorage {
                     path: "\(group.path).\(layout.projection)", weightShape: layout.weightShape, rows: rows,
                     scale: scale, perExpert: Self.difference(perExpert, reference),
                     stacked: Self.difference(stackedResult, reference),
-                    between: Self.difference(perExpert, stackedResult)))
+                    between: Self.difference(perExpert, stackedResult),
+                    copied: copied.map { Self.difference($0, reference) } ?? 0,
+                    wide: wide.map { wide in Self.difference(wide, wideReference!) } ?? 0))
             }
         }
         return result

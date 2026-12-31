@@ -320,6 +320,11 @@ final class EngineTests: XCTestCase {
         let engine = HyperdriveEngine(plan: plan, loader: loader, configuration: EngineConfiguration(), budget: 1 << 20)
         defer { engine.release() }
         train(engine, a: [1], b: [2], rounds: 10)
+        // Let the training's own speculative reads finish and forget them:
+        // only the read under test is counted.
+        engine.waitUntilIdle()
+        loader.reset()
+        engine.evict([units[2]])
         loader.failingSpeculative = [units[2]]
         engine.observe(group: 0, experts: [1], decode: true)
         engine.waitUntilIdle()

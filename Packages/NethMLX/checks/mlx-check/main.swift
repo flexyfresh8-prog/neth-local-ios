@@ -380,6 +380,7 @@ do {
                     "path": diagnosis.path, "weight_shape": diagnosis.weightShape, "rows": diagnosis.rows,
                     "scale": Double(diagnosis.scale), "per_expert": Double(diagnosis.perExpert),
                     "stacked": Double(diagnosis.stacked), "between": Double(diagnosis.between),
+                    "copied": Double(diagnosis.copied), "wide": Double(diagnosis.wide),
                 ])
             }
         }
