@@ -488,7 +488,27 @@ public final class ExpertStorage: @unchecked Sendable {
         guard !replacements.isEmpty else {
             throw ExpertStorageError.unsupported("the model has no switch projection to replace")
         }
-        model.update(modules: ModuleChildren.unflattened(replacements))
+        // Layers without experts (LFM2's dense layers) leave holes in the layer
+        // array, which MLX rejects. An empty dictionary leaves a layer as it is.
+        var tree = ModuleChildren.unflattened(replacements)
+        for key in Array(tree.keys) {
+            tree[key] = tree[key].map(Self.fillingHoles)
+        }
+        try model.update(modules: tree, verify: .none)
+    }
+
+    private static func fillingHoles(_ item: NestedItem<String, Module>) -> NestedItem<String, Module> {
+        switch item {
+        case .array(let items):
+            return .array(items.map {
+                if case .none = $0 { return .dictionary([:]) }
+                return fillingHoles($0)
+            })
+        case .dictionary(let values):
+            return .dictionary(values.mapValues(fillingHoles))
+        default:
+            return item
+        }
     }
 
     /// Reads a projection's bias rows into one array of the stacked shape.

@@ -205,7 +205,7 @@ private struct ChatScreen: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             // Cancelling here would defeat storage offload, so trim instead.
-            if chat.running && cloud.compute == nil && effectiveModel?.format == .mlx && mlxStorage != .off {
+            if chat.running && cloud.compute == nil && effectiveModel?.format == .mlx && chat.isOffloading {
                 chat.trimMemory()
             } else {
                 chat.unload()

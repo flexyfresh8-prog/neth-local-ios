@@ -408,6 +408,8 @@ public final class MlxEngine: @unchecked Sendable {
     }
 
     /// Frees caches under memory pressure and keeps the model loaded.
+    public var isOffloading: Bool { ExpertStorage.shared.status.active }
+
     public func trimMemory() {
         Memory.clearCache()
     }

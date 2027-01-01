@@ -149,7 +149,9 @@ public enum Architectures {
         }) {
             return known
         }
-        if paths.contains(where: { $0.contains(gptOSS.blockMarker) }) {
+        // Other families (AFMoE) also use ".mlp.experts", so the path only
+        // identifies GPT-OSS when the checkpoint declares no type.
+        if declared.isEmpty, paths.contains(where: { $0.contains(gptOSS.blockMarker) }) {
             return gptOSS
         }
         // qwen3-moe, olmoe, lfm2-moe and mixtral share one block path and differ

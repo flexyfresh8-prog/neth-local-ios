@@ -37,6 +37,8 @@ final class MlxLocalEngine: @unchecked Sendable {
         MlxEngine.summarize(directory: directory)
     }
 
+    var isOffloading: Bool { runtime.isOffloading }
+
     func trimMemory() {
         runtime.trimMemory()
     }
